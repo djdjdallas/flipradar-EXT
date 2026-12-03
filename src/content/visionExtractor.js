@@ -2,8 +2,8 @@
 // Uses screenshot + Gemini Vision to extract listing data
 // DOM-agnostic — resilient to Facebook layout changes
 
-import { API_BASE_URL } from './config.js';
-import { getAuthToken, setState } from './state.js';
+import { isAuthenticated } from './state.js';
+import { apiRequest } from './apiClient.js';
 import { parsePrice } from './utils/pricing.js';
 
 /**
@@ -32,76 +32,43 @@ function captureScreenshot() {
 
 /**
  * Extract listing data using screenshot + Gemini Vision
- * Captures the visible tab and sends to the vision-extract API
+ * Captures the visible tab and sends to the vision-extract API.
+ * The service worker refuses the capture unless this tab is still the visible
+ * one, so an unrelated tab can never be uploaded.
  *
  * @returns {Promise<object|null>} - Extracted data or null if failed
  */
 export async function extractWithVision() {
-  let authToken = getAuthToken();
-
-  // Fallback: if in-memory state has no token, try reading storage directly
-  if (!authToken) {
-    const result = await new Promise(r => chrome.storage.local.get(['authToken'], r));
-    authToken = result?.authToken || null;
-    if (authToken) {
-      setState({ authToken });
-      console.log('[FlipChecker] Vision: recovered auth token from storage');
-    }
-  }
-
-  if (!authToken) {
+  if (!isAuthenticated()) {
     console.log('[FlipChecker] Vision extraction skipped - not logged in');
     return null;
   }
 
-  // Capture screenshot
+  const pageUrl = window.location.href;
+
   const screenshot = await captureScreenshot();
   if (!screenshot) {
     console.log('[FlipChecker] Vision extraction skipped - screenshot capture failed');
     return null;
   }
 
-  console.log('[FlipChecker] Sending screenshot to vision extraction (' + Math.round(screenshot.length / 1024) + ' KB)');
+  // The SPA may have navigated while capturing: the image would not match pageUrl
+  if (window.location.href !== pageUrl) {
+    console.log('[FlipChecker] Vision extraction skipped - navigated during capture');
+    return null;
+  }
 
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({
-      type: 'apiRequest',
-      url: `${API_BASE_URL}/api/vision-extract`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authToken}`
-      },
-      body: {
-        screenshot,
-        url: window.location.href
-      }
-    }, (response) => {
-      if (chrome.runtime.lastError) {
-        console.log('[FlipChecker] Vision extraction message error:', chrome.runtime.lastError);
-        resolve(null);
-        return;
-      }
-
-      if (!response) {
-        console.log('[FlipChecker] Vision extraction - no response');
-        resolve(null);
-        return;
-      }
-
-      if (!response.ok) {
-        console.log('[FlipChecker] Vision extraction failed:', response.status, response.error || response.data?.error);
-        resolve(null);
-        return;
-      }
-
-      if (response.data?.error) {
-        console.log('[FlipChecker] Vision extraction API error:', response.data.error);
-      }
-      console.log('[FlipChecker] Vision extraction successful:', response.data);
-      resolve(response.data);
-    });
+  const response = await apiRequest('/api/vision-extract', 'POST', {
+    screenshot,
+    url: pageUrl
   });
+
+  if (!response.ok || !response.data || response.data.error) {
+    console.log('[FlipChecker] Vision extraction failed:', response.status, response.error || response.data?.error);
+    return null;
+  }
+
+  return response.data;
 }
 
 /**

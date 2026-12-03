@@ -1,243 +1,321 @@
 // FlipChecker - Background Service Worker
+//
+// Security model:
+// - The service worker is the ONLY place that attaches the bearer token to a
+//   request. Content scripts and the popup ask it to call an allowlisted API
+//   path; they never send a URL or an Authorization header.
+// - Messages are only accepted from this extension's own contexts.
+// - Screenshots are bound to the tab that asked for them.
 
-// API base URL
-const API_BASE_URL = 'https://www.flipchecker.io';
+import { API_BASE_URL, AUTH_STORAGE_KEYS } from '../shared/constants.js';
+import { validateApiRequest } from '../shared/apiPolicy.js';
 
-// Listen for messages from content script and popup
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === 'openLogin') {
-    // Open login page in new tab
-    chrome.tabs.create({
-      url: `${API_BASE_URL}/auth/extension`
+const REQUEST_TIMEOUT_MS = 30000;
+const MARKETPLACE_TAB_PATTERN = '*://www.facebook.com/marketplace/*';
+
+// ── Helpers ──────────────────────────────────────────────────────────────
+
+/** Send a message to every open Marketplace tab (errors ignored for idle tabs). */
+function notifyMarketplaceTabs(message) {
+  chrome.tabs.query({ url: MARKETPLACE_TAB_PATTERN }, (tabs) => {
+    (tabs || []).forEach(tab => {
+      chrome.tabs.sendMessage(tab.id, message).catch(() => {});
     });
-    sendResponse({ success: true });
-  } else if (message.type === 'openUpgrade') {
-    // Open pricing page in new tab
-    chrome.tabs.create({
-      url: `${API_BASE_URL}/pricing`
-    });
-    sendResponse({ success: true });
-  } else if (message.type === 'getAuthToken') {
-    // Return stored auth token
-    chrome.storage.local.get(['authToken', 'user'], (result) => {
-      sendResponse({
-        token: result.authToken || null,
-        user: result.user || null
-      });
-    });
-    return true; // Keep channel open for async response
-  } else if (message.type === 'logout') {
-    // Clear auth data
-    chrome.storage.local.remove(['authToken', 'user'], () => {
-      sendResponse({ success: true });
-    });
-    return true;
-  } else if (message.type === 'getApiBaseUrl') {
-    sendResponse({ url: API_BASE_URL });
-  } else if (message.type === 'soldDataCaptured') {
-    // Relay sold data capture events from eBay tabs to FB Marketplace tabs
-    chrome.tabs.query({ url: '*://www.facebook.com/marketplace/*' }, (tabs) => {
-      tabs.forEach(tab => {
-        chrome.tabs.sendMessage(tab.id, {
-          type: 'soldDataAvailable',
-          data: message.data
-        }).catch(() => {}); // Ignore errors for inactive tabs
-      });
-    });
-    sendResponse({ success: true });
-  } else if (message.type === 'captureScreenshot') {
-    // Capture visible tab as JPEG screenshot for vision extraction
-    chrome.tabs.captureVisibleTab(null, { format: 'jpeg', quality: 80 }, (dataUrl) => {
-      if (chrome.runtime.lastError) {
-        console.error('[FlipChecker] Screenshot capture error:', chrome.runtime.lastError);
-        sendResponse({ success: false, error: chrome.runtime.lastError.message });
-        return;
-      }
+  });
+}
 
-      // Strip the data URL prefix to get raw base64
-      const base64Data = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
-      sendResponse({ success: true, screenshot: base64Data });
-    });
-    return true; // Keep channel open for async response
-  } else if (message.type === 'apiRequest') {
-    // Proxy API requests from content scripts to bypass CORS
-    // Only allow requests to our own API
-    if (!message.url || !message.url.startsWith(API_BASE_URL)) {
-      console.warn('[FlipChecker] API proxy blocked request to non-API URL:', message.url);
-      sendResponse({
-        ok: false,
-        status: 0,
-        error: 'URL not allowed'
-      });
-      return true;
-    }
+/** Remove every credential and tell open UIs the session is gone. */
+async function clearAuth() {
+  await chrome.storage.local.remove(AUTH_STORAGE_KEYS);
+  notifyMarketplaceTabs({ type: 'authCleared' });
+  chrome.runtime.sendMessage({ type: 'authCleared' }).catch(() => {});
+}
 
-    (async () => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
+// Single-flight refresh. Supabase refresh tokens are single-use (rotated on
+// every refresh), so two concurrent refreshes with the same token would make
+// the second one fail and log the user out. All callers share one promise.
+let refreshInFlight = null;
 
-      try {
-        const fetchOptions = {
-          method: message.method || 'GET',
-          headers: message.headers || {},
-          signal: controller.signal
-        };
+/**
+ * Exchange the stored refresh token for a new access token.
+ * @returns {Promise<string|null>} - New access token, or null (auth cleared) on failure
+ */
+function refreshAccessToken() {
+  if (refreshInFlight) return refreshInFlight;
 
-        // Only add body for non-GET requests
-        if (message.body && message.method !== 'GET') {
-          fetchOptions.body = JSON.stringify(message.body);
-        }
-
-        const response = await fetch(message.url, fetchOptions);
-
-        // Try to parse JSON response
-        let data;
-        try {
-          data = await response.json();
-        } catch (jsonError) {
-          console.warn('[FlipChecker] API proxy: failed to parse JSON response:', jsonError.message);
-          data = null;
-        }
-
-        sendResponse({
-          ok: response.ok,
-          status: response.status,
-          data
-        });
-      } catch (error) {
-        console.error('[FlipChecker] API proxy error:', error);
-        sendResponse({
-          ok: false,
-          status: 0,
-          error: error.name === 'AbortError' ? 'Request timed out' : error.message
-        });
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    })();
-    return true; // Keep channel open for async response
-  }
-
-  return true;
-});
-
-// Listen for tab updates to catch auth callback
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.url && changeInfo.url.includes('/auth/extension/callback')) {
-    // Validate the callback URL origin matches our API (normalize www vs non-www)
+  refreshInFlight = (async () => {
     try {
-      const urlObj = new URL(changeInfo.url);
-      const apiObj = new URL(API_BASE_URL);
-      const normalizeHost = (h) => h.replace(/^www\./, '');
-      if (urlObj.protocol !== apiObj.protocol || normalizeHost(urlObj.hostname) !== normalizeHost(apiObj.hostname)) {
-        console.warn('[FlipChecker] Auth callback blocked from unexpected origin:', urlObj.origin);
-        return;
+      const { refreshToken } = await chrome.storage.local.get(['refreshToken']);
+      if (!refreshToken) {
+        await clearAuth();
+        return null;
       }
-    } catch {
-      console.warn('[FlipChecker] Auth callback URL parse failed:', changeInfo.url);
-      return;
+
+      const response = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken })
+      });
+
+      if (response.ok) {
+        const data = await response.json().catch(() => null);
+        if (data?.access_token) {
+          const update = { authToken: data.access_token };
+          if (data.refresh_token) update.refreshToken = data.refresh_token;
+          await chrome.storage.local.set(update);
+          console.log('[FlipChecker] Token refreshed');
+          return data.access_token;
+        }
+      }
+
+      // Only a definite rejection ends the session. A 5xx is the server's
+      // problem, so keep the credentials and let the next request retry.
+      if (response.status >= 400 && response.status < 500) {
+        console.log('[FlipChecker] Refresh rejected, clearing auth');
+        await clearAuth();
+      }
+      return null;
+    } catch (error) {
+      // Network failure: keep credentials, the user may just be offline.
+      console.error('[FlipChecker] Token refresh failed:', error);
+      return null;
+    } finally {
+      refreshInFlight = null;
     }
-    handleAuthCallback(changeInfo.url, tabId);
+  })();
+
+  return refreshInFlight;
+}
+
+/** Perform one authenticated API call. */
+async function callApi(path, method, body, token) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const headers = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const options = { method, headers, signal: controller.signal };
+    if (body !== undefined && body !== null && method !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+
+    const response = await fetch(`${API_BASE_URL}${path}`, options);
+    const data = await response.json().catch(() => null);
+    return { ok: response.ok, status: response.status, data };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Proxy an API request for a content script or the popup.
+ * On 401 it refreshes the token once and retries, so callers never deal with
+ * token expiry themselves.
+ */
+async function handleApiRequest(message) {
+  const check = validateApiRequest(message.path, message.method);
+  if (!check.ok) {
+    console.warn('[FlipChecker] API proxy blocked request:', message.path, message.method);
+    return { ok: false, status: 0, error: check.error };
+  }
+
+  try {
+    const { authToken } = await chrome.storage.local.get(['authToken']);
+    if (!authToken) {
+      return { ok: false, status: 401, error: 'Not signed in' };
+    }
+
+    let result = await callApi(check.path, check.method, message.body, authToken);
+
+    if (result.status === 401) {
+      const newToken = await refreshAccessToken();
+      if (newToken) {
+        result = await callApi(check.path, check.method, message.body, newToken);
+      }
+    }
+    return result;
+  } catch (error) {
+    console.error('[FlipChecker] API proxy error:', error);
+    return {
+      ok: false,
+      status: 0,
+      error: error.name === 'AbortError' ? 'Request timed out' : error.message
+    };
+  }
+}
+
+/**
+ * Capture a screenshot for the tab that asked for it, and only that tab.
+ *
+ * captureVisibleTab() grabs whatever is visible in a window. If the user
+ * switches tabs or navigates while extraction runs, that could be an unrelated
+ * page (email, banking) which would then be uploaded for AI extraction. So we
+ * check before AND after the capture that the requesting tab is still the
+ * active tab of its window and still on the same URL, and discard otherwise.
+ */
+async function handleCaptureScreenshot(sender) {
+  const requester = sender.tab;
+  if (!requester || requester.id == null) {
+    return { success: false, error: 'Screenshot must be requested from a tab' };
+  }
+
+  const isSameVisibleTab = async () => {
+    const tab = await chrome.tabs.get(requester.id).catch(() => null);
+    return !!tab && tab.active && tab.windowId === requester.windowId && tab.url === requester.url;
+  };
+
+  try {
+    if (!(await isSameVisibleTab())) {
+      return { success: false, error: 'Requesting tab is not visible' };
+    }
+
+    const dataUrl = await chrome.tabs.captureVisibleTab(requester.windowId, { format: 'jpeg', quality: 80 });
+
+    if (!(await isSameVisibleTab())) {
+      console.warn('[FlipChecker] Tab changed during capture, screenshot discarded');
+      return { success: false, error: 'Tab changed during capture' };
+    }
+
+    return { success: true, screenshot: dataUrl.replace(/^data:image\/jpeg;base64,/, '') };
+  } catch (error) {
+    console.error('[FlipChecker] Screenshot capture error:', error);
+    return { success: false, error: error.message };
+  }
+}
+
+// ── Message router ───────────────────────────────────────────────────────
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only this extension's own contexts may use these handlers.
+  if (sender.id !== chrome.runtime.id || !message || typeof message.type !== 'string') {
+    return false;
+  }
+
+  switch (message.type) {
+    case 'openLogin':
+      chrome.tabs.create({ url: `${API_BASE_URL}/auth/extension` });
+      sendResponse({ success: true });
+      return false;
+
+    case 'openUpgrade':
+      chrome.tabs.create({ url: `${API_BASE_URL}/pricing` });
+      sendResponse({ success: true });
+      return false;
+
+    case 'getAuthStatus':
+      // Reports WHETHER the user is signed in. The token itself is never
+      // handed to another context.
+      chrome.storage.local.get(['authToken', 'user'], (result) => {
+        sendResponse({ loggedIn: !!result.authToken, user: result.user || null });
+      });
+      return true; // async response
+
+    case 'logout':
+      clearAuth().then(() => sendResponse({ success: true }));
+      return true;
+
+    case 'soldDataCaptured':
+      // Relay sold data captured on an eBay tab to open Marketplace tabs
+      notifyMarketplaceTabs({ type: 'soldDataAvailable', data: message.data });
+      sendResponse({ success: true });
+      return false;
+
+    case 'captureScreenshot':
+      handleCaptureScreenshot(sender).then(sendResponse);
+      return true;
+
+    case 'apiRequest':
+      handleApiRequest(message).then(sendResponse);
+      return true;
+
+    default:
+      return false;
   }
 });
 
-// Handle the auth callback URL
-async function handleAuthCallback(url, tabId) {
+// ── Auth callback ────────────────────────────────────────────────────────
+// TODO(phase 1, needs web app change): tokens still arrive as URL query
+// parameters. Replace with a single-use, short-lived code exchanged by POST.
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return;
+
+  let urlObj;
   try {
-    const urlObj = new URL(url);
+    urlObj = new URL(changeInfo.url);
+  } catch {
+    return;
+  }
+
+  // Exact origin + exact path. (A substring check on the whole URL would also
+  // match the path appearing inside another site's query string.)
+  const apiObj = new URL(API_BASE_URL);
+  const normalizeHost = (h) => h.replace(/^www\./, '');
+  if (urlObj.protocol !== 'https:' ||
+      normalizeHost(urlObj.hostname) !== normalizeHost(apiObj.hostname) ||
+      urlObj.pathname.replace(/\/$/, '') !== '/auth/extension/callback') {
+    return;
+  }
+
+  handleAuthCallback(urlObj, tabId);
+});
+
+async function handleAuthCallback(urlObj, tabId) {
+  try {
     const token = urlObj.searchParams.get('token');
     const refreshToken = urlObj.searchParams.get('refresh_token');
     const userJson = urlObj.searchParams.get('user');
+    if (!token) return;
 
-    if (token) {
-      const user = userJson ? JSON.parse(decodeURIComponent(userJson)) : null;
-
-      // Store the token, refresh token, and user info
-      const storageData = {
-        authToken: token,
-        user: user
-      };
-      if (refreshToken) {
-        storageData.refreshToken = refreshToken;
+    let user = null;
+    if (userJson) {
+      try {
+        user = JSON.parse(userJson); // searchParams already URL-decodes
+      } catch {
+        try { user = JSON.parse(decodeURIComponent(userJson)); } catch { user = null; }
       }
-      await chrome.storage.local.set(storageData);
-
-      console.log('[FlipChecker] Auth successful, token stored (refresh token:', !!refreshToken, ')');
-
-      // Close the auth tab and show success
-      chrome.tabs.remove(tabId);
-
-      // Notify any open extension pages
-      chrome.runtime.sendMessage({ type: 'authSuccess', user });
     }
+
+    // Start from a clean slate so a previous account's refresh token can
+    // never be paired with the new access token.
+    await chrome.storage.local.remove(AUTH_STORAGE_KEYS);
+    const storageData = { authToken: token, user };
+    if (refreshToken) storageData.refreshToken = refreshToken;
+    await chrome.storage.local.set(storageData);
+
+    console.log('[FlipChecker] Auth successful (refresh token:', !!refreshToken, ')');
+
+    // Close the tab right away so the token-bearing URL does not linger
+    chrome.tabs.remove(tabId).catch(() => {});
+
+    notifyMarketplaceTabs({ type: 'authSuccess', user });
+    chrome.runtime.sendMessage({ type: 'authSuccess', user }).catch(() => {});
   } catch (error) {
     console.error('[FlipChecker] Auth callback error:', error);
   }
 }
 
-// Periodic token refresh — use refresh_token to get a new access token
+// ── Periodic token check ─────────────────────────────────────────────────
+
 chrome.alarms.create('tokenRefresh', { periodInMinutes: 30 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === 'tokenRefresh') {
-    const result = await chrome.storage.local.get(['authToken', 'refreshToken', 'user']);
-    if (!result.authToken) return;
+  if (alarm.name !== 'tokenRefresh') return;
 
-    try {
-      // First check if current token is still valid
-      const checkResponse = await fetch(`${API_BASE_URL}/api/usage`, {
-        headers: {
-          'Authorization': `Bearer ${result.authToken}`
-        }
-      });
+  const { authToken } = await chrome.storage.local.get(['authToken']);
+  if (!authToken) return;
 
-      if (checkResponse.ok) {
-        console.log('[FlipChecker] Token still valid');
-        return;
-      }
-
-      if (checkResponse.status === 401 && result.refreshToken) {
-        // Token expired — attempt refresh via Supabase
-        console.log('[FlipChecker] Token expired, attempting refresh...');
-        const refreshResponse = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: result.refreshToken })
-        });
-
-        if (refreshResponse.ok) {
-          const data = await refreshResponse.json();
-          if (data.access_token) {
-            const storageUpdate = { authToken: data.access_token };
-            if (data.refresh_token) {
-              storageUpdate.refreshToken = data.refresh_token;
-            }
-            await chrome.storage.local.set(storageUpdate);
-            console.log('[FlipChecker] Token refreshed successfully');
-
-            // Notify content scripts about the new token
-            chrome.tabs.query({ url: '*://www.facebook.com/marketplace/*' }, (tabs) => {
-              tabs.forEach(tab => {
-                chrome.tabs.sendMessage(tab.id, {
-                  type: 'authSuccess',
-                  user: result.user
-                }).catch(() => {});
-              });
-            });
-            return;
-          }
-        }
-
-        // Refresh failed — clear auth
-        console.log('[FlipChecker] Token refresh failed, clearing auth');
-        await chrome.storage.local.remove(['authToken', 'refreshToken', 'user']);
-      } else if (checkResponse.status === 401) {
-        // No refresh token available — clear auth
-        console.log('[FlipChecker] Token expired, no refresh token available');
-        await chrome.storage.local.remove(['authToken', 'user']);
-      }
-    } catch (error) {
-      console.error('[FlipChecker] Token refresh check failed:', error);
+  try {
+    // /api/usage is a cheap authenticated call. A 401 means the access token
+    // expired, so refresh now rather than on the user's next click.
+    const check = await callApi('/api/usage', 'GET', null, authToken);
+    if (check.status === 401) {
+      await refreshAccessToken();
     }
+  } catch (error) {
+    console.error('[FlipChecker] Token check failed:', error);
   }
 });

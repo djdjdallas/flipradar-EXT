@@ -474,7 +474,7 @@ export async function createOverlay(data, priceData = null, alertMatches = []) {
     `;
   }
 
-  // Check for real sold data from eBay page reader
+  // Sold data captured by the eBay page reader for this exact title (no fuzzy reuse)
   const soldData = await getStoredSoldData(data.title);
   const hasRealSoldData = soldData && soldData.stats && soldData.stats.count > 0;
 
@@ -494,14 +494,14 @@ export async function createOverlay(data, priceData = null, alertMatches = []) {
     html += `
       <div class="ebay-section real-data">
         <div class="ebay-label">
-          <span class="real-badge">REAL</span> eBay Sold Prices
+          <span class="real-badge">SOLD</span> eBay Sold Search Results
         </div>
         <div class="ebay-range">${formatPrice(stats.low)} - ${formatPrice(stats.high)}</div>
         <div class="ebay-stats-row">
           <span>Median: ${formatPrice(stats.median)}</span>
           <span>Avg: ${formatPrice(stats.avg)}</span>
         </div>
-        <div class="source-tag">${stats.count} sold listings analyzed</div>
+        <div class="source-tag">${stats.count} sold listings from your eBay search. Check they match this exact item and condition.</div>
         ${soldData.samples && soldData.samples.length > 0 ? `
           <div class="samples">
             ${soldData.samples.slice(0, 3).map(s => `
@@ -574,28 +574,27 @@ export async function createOverlay(data, priceData = null, alertMatches = []) {
       `;
     }
   } else if (hasApiData && !hasEbayPrices) {
-    // API returned successfully but no eBay listings found
+    // API answered but found no comparable listings. Say so; never invent a
+    // range from the seller's own asking price.
     html += `
       <div class="ebay-section">
         <div class="ebay-label">Est. eBay Value</div>
-        <div class="ebay-range" style="font-size: 14px; color: #09090B80;">No eBay data found</div>
-        <div class="source-tag">Try searching eBay manually below</div>
+        <div class="ebay-range" style="font-size: 14px; color: #09090B80;">Insufficient market data</div>
+        <div class="source-tag">Unable to estimate profit. Try searching eBay manually below.</div>
       </div>
     `;
-  } else if (!loggedIn || needsUpgrade) {
-    // Show basic estimate for non-logged-in users
-    const basicLow = data.price ? Math.round(data.price * 0.7) : null;
-    const basicHigh = data.price ? Math.round(data.price * 1.5) : null;
-    if (basicLow && basicHigh) {
-      html += `
-        <div class="ebay-section">
-          <div class="ebay-label">Est. eBay Value (rough)</div>
-          <div class="ebay-range">${formatPrice(basicLow)} - ${formatPrice(basicHigh)}</div>
-          <div class="source-tag">Sign in for better data</div>
-        </div>
-      `;
-    }
+  } else if (loggedIn && !needsUpgrade) {
+    // Lookup failed (network / server error)
+    html += `
+      <div class="ebay-section">
+        <div class="ebay-label">Est. eBay Value</div>
+        <div class="ebay-range" style="font-size: 14px; color: #09090B80;">Market data unavailable</div>
+        <div class="source-tag">Could not load pricing. Close and click Check Flip to retry.</div>
+      </div>
+    `;
   }
+  // Signed out or over the daily limit: the prompts above already explain why
+  // there is no valuation. No estimate is shown without market data.
 
   // Meta info
   html += `
@@ -634,9 +633,7 @@ export async function createOverlay(data, priceData = null, alertMatches = []) {
   shadow.innerHTML = html;
 
   // Event listeners
-  shadow.getElementById('close-overlay').addEventListener('click', () => {
-    overlay.remove();
-  });
+  shadow.getElementById('close-overlay').addEventListener('click', () => closeOverlay(overlay));
 
   const loginBtn = shadow.getElementById('login-btn');
   if (loginBtn) {
@@ -664,24 +661,96 @@ export async function createOverlay(data, priceData = null, alertMatches = []) {
     saveBtn.disabled = false;
     saveBtn.textContent = 'Save Deal';
 
-    if (result.success && !result.local) {
-      msg.textContent = 'Deal saved!';
-      msg.className = 'saved-msg success';
-    } else if (result.success && result.local) {
-      msg.textContent = 'Saved locally (sign in to sync)';
-      msg.className = 'saved-msg local';
-    } else {
-      msg.textContent = result.error || 'Failed to save';
-      msg.className = 'saved-msg error';
-    }
+    // cloud = green, device-only = amber, rejected/failed = red
+    const cls = { cloud: 'success', local: 'local', rejected: 'error', failed: 'error' };
+    msg.textContent = result.message;
+    msg.className = 'saved-msg ' + (cls[result.status] || 'error');
     msg.style.display = 'block';
 
     setTimeout(() => {
       msg.style.display = 'none';
-    }, 3000);
+    }, 6000);
   });
 
   document.body.appendChild(overlay);
+}
+
+/**
+ * Ask the user to confirm or fill in the listing details.
+ * Shown when extraction could not read BOTH title and price, so the extension
+ * never values a listing from incomplete or mismatched data.
+ *
+ * @param {object} data - Partial listing data used to prefill the form
+ * @param {Function} onConfirm - Called with { title, price } when submitted
+ */
+export function createConfirmOverlay(data, onConfirm) {
+  const existing = document.getElementById(OVERLAY_ID);
+  if (existing) {
+    existing.remove();
+  }
+
+  const overlay = document.createElement('div');
+  overlay.id = OVERLAY_ID;
+  const shadow = overlay.attachShadow({ mode: 'open' });
+
+  shadow.innerHTML = `
+    ${getOverlayStyles()}
+    <style>
+      .confirm { padding: 12px 16px; }
+      .confirm-note { font-size: 12px; font-weight: 600; margin-bottom: 10px; }
+      .confirm label { display: block; font-size: 10px; font-weight: 700; text-transform: uppercase; margin: 8px 0 4px; }
+      .confirm input {
+        width: 100%; padding: 8px; font-size: 13px;
+        border: 2px solid #09090B; background: #fff; color: #09090B;
+      }
+      .confirm-error { color: #dc2626; font-size: 12px; font-weight: 700; margin-top: 8px; display: none; }
+    </style>
+    <div class="container">
+      <div class="header">
+        <span class="logo">FLIPCHECKER</span>
+        <button class="close-btn" id="close-overlay">&times;</button>
+      </div>
+      <form class="confirm" id="confirm-form">
+        <div class="confirm-note">Couldn't read this listing reliably. Confirm the details to check it.</div>
+        <label for="confirm-title">Item</label>
+        <input id="confirm-title" type="text" maxlength="300" placeholder="e.g. Nintendo Switch OLED 64GB" />
+        <label for="confirm-price">Asking price ($)</label>
+        <input id="confirm-price" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0" />
+        <div class="confirm-error" id="confirm-error">Enter the item name and asking price.</div>
+        <div class="buttons" style="padding: 12px 0 0;">
+          <button class="btn btn-success" type="submit">Check Flip</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  // Set values through the DOM (not the template) so extracted text can never
+  // be interpreted as markup.
+  const titleInput = shadow.getElementById('confirm-title');
+  const priceInput = shadow.getElementById('confirm-price');
+  titleInput.value = data.title || '';
+  priceInput.value = typeof data.price === 'number' ? String(data.price) : '';
+
+  shadow.getElementById('close-overlay').addEventListener('click', () => closeOverlay(overlay));
+
+  shadow.getElementById('confirm-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const title = titleInput.value.trim();
+    const price = parseFloat(priceInput.value);
+    if (!title || !Number.isFinite(price) || price < 0) {
+      shadow.getElementById('confirm-error').style.display = 'block';
+      return;
+    }
+    onConfirm({ title, price });
+  });
+
+  // Facebook listens for keys globally; keep typing inside the form
+  ['keydown', 'keyup', 'keypress'].forEach(type => {
+    overlay.addEventListener(type, (e) => e.stopPropagation());
+  });
+
+  document.body.appendChild(overlay);
+  (data.title ? priceInput : titleInput).focus();
 }
 
 /**
@@ -764,11 +833,28 @@ export function createLoadingOverlay(data) {
   return overlay;
 }
 
+// Handler passed to the last showTriggerButton() call, kept so the button can
+// be restored when the overlay is closed (otherwise the user has to navigate
+// away and back to check the same listing again).
+let lastTriggerHandler = null;
+
+/**
+ * Close the overlay and bring the Check Flip button back
+ * @param {HTMLElement} overlay
+ */
+function closeOverlay(overlay) {
+  overlay.remove();
+  if (lastTriggerHandler) {
+    showTriggerButton(lastTriggerHandler);
+  }
+}
+
 /**
  * Show the trigger button that initiates the overlay
  * @param {Function} onClick - Callback when button is clicked
  */
 export function showTriggerButton(onClick) {
+  lastTriggerHandler = onClick;
   console.log('[FlipChecker] showTriggerButton called for URL:', window.location.href);
 
   // Always remove existing overlay when showing button for a new item

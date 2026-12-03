@@ -1,13 +1,14 @@
 // FlipChecker — Popup Script (Neo-Brutalism UI)
 
-const API_BASE_URL = 'https://www.flipchecker.io';
-const EBAY_FEE_MULTIPLIER = 0.87; // 13% eBay + PayPal fees
+import { API_BASE_URL, EBAY_FEE_MULTIPLIER } from '../shared/constants.js';
+import { classifySaveResponse } from '../shared/saveStates.js';
+import { soldQueryKey } from '../shared/soldKey.js';
 
 // ── DOM refs ──
 const els = {};
 
 // ── State ──
-let authToken = null;
+let loggedIn = false;
 let ebayUrl = null;
 let currentTitle = null;
 let currentPrice = null;
@@ -49,22 +50,37 @@ function cacheDomRefs() {
   els.btnSave = document.getElementById('btn-save-deal');
   els.linkDeals = document.getElementById('link-deals');
   els.linkSettings = document.getElementById('link-settings');
+  els.linkAuth = document.getElementById('link-auth');
 }
 
 // ── Auth ──
+// The popup only learns whether a session exists. The token stays in the
+// service worker, which attaches it to proxied API calls.
 function loadAuth() {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'getAuthToken' }, (res) => {
-      if (chrome.runtime.lastError) {
-        resolve();
-        return;
-      }
-      if (res) {
-        authToken = res.token;
-      }
+    chrome.runtime.sendMessage({ type: 'getAuthStatus' }, (res) => {
+      loggedIn = !chrome.runtime.lastError && !!res?.loggedIn;
+      renderAuthLink();
       resolve();
     });
   });
+}
+
+function renderAuthLink() {
+  els.linkAuth.textContent = loggedIn ? 'SIGN OUT' : 'SIGN IN';
+}
+
+function handleAuthLink() {
+  if (loggedIn) {
+    // Service worker clears access token, refresh token and user, then
+    // notifies open Marketplace tabs.
+    chrome.runtime.sendMessage({ type: 'logout' }, () => {
+      loggedIn = false;
+      renderAuthLink();
+    });
+  } else {
+    chrome.runtime.sendMessage({ type: 'openLogin' });
+  }
 }
 
 // ── Tab helpers ──
@@ -101,11 +117,16 @@ async function populateListing(tab) {
 
   // Read eBay sold data from storage (populated by ebay-reader or API cache)
   const storage = await getStorage(['flipchecker_last_sold']);
-  const sold = storage.flipchecker_last_sold;
+  const lastSold = storage.flipchecker_last_sold;
 
-  // Determine best title: tab title or sold query
-  currentTitle = title || sold?.query || 'Unknown Item';
+  currentTitle = title || 'Unknown Item';
   els.itemName.textContent = currentTitle;
+
+  // Only use the last eBay sold search if it was for THIS item (same normalised
+  // key) and is under 24h old. Otherwise it is another product's prices.
+  const titleKey = soldQueryKey(title);
+  const sold = (lastSold && titleKey && lastSold.key === titleKey &&
+    Date.now() - (lastSold.timestamp || 0) < 24 * 60 * 60 * 1000) ? lastSold : null;
 
   if (sold?.stats) {
     const avg = sold.stats.avg;
@@ -189,6 +210,8 @@ function setupEventListeners() {
   els.linkSettings.addEventListener('click', () => {
     chrome.tabs.create({ url: `${API_BASE_URL}/dashboard/settings` });
   });
+
+  els.linkAuth.addEventListener('click', handleAuthLink);
 }
 
 // ── Save deal ──
@@ -224,39 +247,40 @@ async function handleSaveDeal() {
   const itemIdMatch = sourceUrl.match(/\/marketplace\/item\/(\d+)/);
   const itemId = itemIdMatch ? itemIdMatch[1] : null;
 
-  if (authToken) {
-    // Save via API using new extension format (camelCase)
-    chrome.runtime.sendMessage({
-      type: 'apiRequest',
-      url: `${API_BASE_URL}/api/deals`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authToken}`
-      },
-      body: {
-        url: sourceUrl,
-        title: currentTitle,
-        price: currentPrice || 0,
-        itemId: itemId,
-        extractionMethod: 'dom',
-        images: imageUrl ? [imageUrl] : null,
-        ebay_search_url: ebayUrl || ''
-      }
-    }, (response) => {
-      if (response?.ok) {
-        markSaved();
-      } else {
-        // Fallback to local
-        saveLocally(sourceUrl);
-      }
-    });
-  } else {
-    saveLocally(sourceUrl);
+  if (!loggedIn) {
+    saveLocally(sourceUrl, 'SAVED ON THIS DEVICE ONLY');
+    return;
   }
+
+  // Save via the service worker proxy (it attaches the token)
+  chrome.runtime.sendMessage({
+    type: 'apiRequest',
+    path: '/api/deals',
+    method: 'POST',
+    body: {
+      url: sourceUrl,
+      title: currentTitle,
+      price: currentPrice || 0,
+      itemId: itemId,
+      extractionMethod: 'dom',
+      images: imageUrl ? [imageUrl] : null,
+      ebay_search_url: ebayUrl || ''
+    }
+  }, (response) => {
+    const outcome = classifySaveResponse(chrome.runtime.lastError ? null : response);
+
+    if (outcome.action === 'cloud') {
+      setSaveResult('\u2713 DEAL SAVED', true);
+    } else if (outcome.action === 'reject') {
+      // Plan limit: NOT saved anywhere. Say so instead of faking success.
+      setSaveResult('NOT SAVED: LIMIT REACHED', false, outcome.message);
+    } else {
+      saveLocally(sourceUrl, 'SAVED ON THIS DEVICE ONLY', outcome.message);
+    }
+  });
 }
 
-function saveLocally(sourceUrl) {
+function saveLocally(sourceUrl, label, detail) {
   const deal = {
     id: Date.now() + '_' + Math.random().toString(36).substr(2, 9),
     title: currentTitle || 'Unknown Item',
@@ -271,15 +295,27 @@ function saveLocally(sourceUrl) {
     deals.unshift(deal);
     if (deals.length > 100) deals.pop();
     chrome.storage.local.set({ savedDeals: deals }, () => {
-      markSaved();
+      if (chrome.runtime.lastError) {
+        setSaveResult('SAVE FAILED: RETRY', false);
+      } else {
+        setSaveResult(label, true, detail || 'Sign in to sync deals to your dashboard.');
+      }
     });
   });
 }
 
-function markSaved() {
-  els.btnSave.textContent = '\u2713 DEAL SAVED';
-  els.btnSave.classList.add('saved');
-  els.btnSave.disabled = true;
+/**
+ * Show the outcome on the save button.
+ * @param {string} label - Button text
+ * @param {boolean} done - true locks the button; false lets the user retry
+ * @param {string} [detail] - Longer explanation shown as a tooltip
+ */
+function setSaveResult(label, done, detail) {
+  els.btnSave.textContent = label;
+  els.btnSave.title = detail || '';
+  els.btnSave.disabled = done;
+  // Lime "saved" styling is reserved for a real cloud save
+  els.btnSave.classList.toggle('saved', done && label.includes('DEAL SAVED'));
 }
 
 // ── Utilities ──

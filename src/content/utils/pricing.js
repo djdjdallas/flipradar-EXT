@@ -62,7 +62,7 @@ export function getEbayUrl(title) {
  * @param {number} askingPrice - Facebook Marketplace asking price
  * @param {number} ebayLow - Low end of eBay sold price range
  * @param {number} ebayHigh - High end of eBay sold price range
- * @param {number} feeMultiplier - After-fee multiplier (default 0.84 for ~16% fees)
+ * @param {number} feeMultiplier - After-fee multiplier (default from shared constants)
  * @returns {{ low: number, high: number }}
  */
 export function calculateProfit(askingPrice, ebayLow, ebayHigh, feeMultiplier = EBAY_FEE_MULTIPLIER) {

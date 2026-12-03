@@ -1,5 +1,7 @@
 // FlipChecker - eBay Sold Price Reader
 // Reads sold listing prices when user visits eBay sold search pages
+import { soldQueryKey } from '../shared/soldKey.js';
+
 (function() {
   'use strict';
 
@@ -91,20 +93,23 @@
 
   // Store sold data for the current search
   function storeSoldData(query, stats, items) {
+    // Key shared with the Marketplace overlay and popup. Sold data is only
+    // reused for a listing whose title normalises to this exact key.
+    const key = soldQueryKey(query);
+    if (!key) return;
+
     const data = {
       query: query.toLowerCase().trim(),
+      key: key,
       stats: stats,
       samples: items.slice(0, 10), // Store top 10 samples
       timestamp: Date.now(),
       url: window.location.href
     };
 
-    // Store with query as part of key for easy lookup
-    const storageKey = `flipchecker_sold_${query.toLowerCase().replace(/\s+/g, '_').substring(0, 50)}`;
-
     chrome.storage.local.set({
-      [storageKey]: data,
-      flipchecker_last_sold: data // Also store as "last lookup" for easy access
+      [`flipchecker_sold_${key}`]: data,
+      flipchecker_last_sold: data // Last lookup, matched by key before use
     }, () => {
       console.log('[FlipChecker] Sold data stored:', stats);
     });
@@ -241,7 +246,7 @@
         </div>
 
         <div class="flipchecker-badge-title">Sold Prices Captured</div>
-        <div class="flipchecker-badge-query" title="${query}">"${query}"</div>
+        <div class="flipchecker-badge-query" id="flipchecker-badge-query"></div>
 
         <div class="flipchecker-badge-range">
           <div class="flipchecker-badge-range-value">${formatPrice(stats.low)} - ${formatPrice(stats.high)}</div>
@@ -272,6 +277,12 @@
         </div>
       </div>
     `;
+
+    // The query comes from the URL (_nkw), which anyone can craft into a link.
+    // Insert it as text, never as HTML, so it cannot inject markup.
+    const queryEl = badge.querySelector('#flipchecker-badge-query');
+    queryEl.textContent = `"${query}"`;
+    queryEl.title = query;
 
     document.body.appendChild(badge);
 
