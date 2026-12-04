@@ -7,8 +7,8 @@
 // - Messages are only accepted from this extension's own contexts.
 // - Screenshots are bound to the tab that asked for them.
 
-import { API_BASE_URL, AUTH_STORAGE_KEYS } from '../shared/constants.js';
-import { validateApiRequest } from '../shared/apiPolicy.js';
+import { API_BASE_URL, AUTH_STORAGE_KEYS, VISION_EXTRACTION_ENABLED } from '../shared/constants.js';
+import { validateApiRequest, buildApiUrl } from '../shared/apiPolicy.js';
 
 const REQUEST_TIMEOUT_MS = 30000;
 const MARKETPLACE_TAB_PATTERN = '*://www.facebook.com/marketplace/*';
@@ -53,6 +53,8 @@ function refreshAccessToken() {
 
       const response = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
         method: 'POST',
+        redirect: 'error', // never send the refresh token anywhere but the API origin
+        credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken })
       });
@@ -96,13 +98,20 @@ async function callApi(path, method, body, token) {
     const headers = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
-    const options = { method, headers, signal: controller.signal };
+    // Exact-origin check on the final URL (not a string prefix)
+    const url = buildApiUrl(path);
+    if (!url) throw new Error('URL not allowed');
+
+    // redirect: 'error' - the API never redirects, so a redirect means something
+    // is wrong (DNS/host takeover, misconfiguration). Fail instead of following
+    // it with the user's token and request body.
+    const options = { method, headers, signal: controller.signal, redirect: 'error', credentials: 'omit' };
     if (body !== undefined && body !== null && method !== 'GET') {
       headers['Content-Type'] = 'application/json';
       options.body = JSON.stringify(body);
     }
 
-    const response = await fetch(`${API_BASE_URL}${path}`, options);
+    const response = await fetch(url, options);
     const data = await response.json().catch(() => null);
     return { ok: response.ok, status: response.status, data };
   } finally {
@@ -157,6 +166,12 @@ async function handleApiRequest(message) {
  * active tab of its window and still on the same URL, and discard otherwise.
  */
 async function handleCaptureScreenshot(sender) {
+  // Enforced here as well as in the content script: with the flag off, no
+  // context can obtain a screenshot from the worker.
+  if (!VISION_EXTRACTION_ENABLED) {
+    return { success: false, error: 'Screenshot capture is disabled' };
+  }
+
   const requester = sender.tab;
   if (!requester || requester.id == null) {
     return { success: false, error: 'Screenshot must be requested from a tab' };
@@ -196,7 +211,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.type) {
     case 'openLogin':
-      chrome.tabs.create({ url: `${API_BASE_URL}/auth/extension` });
+      // v=2 tells the web app to hand the session back in the URL fragment,
+      // which is never sent to the server (query strings end up in access logs).
+      chrome.tabs.create({ url: `${API_BASE_URL}/auth/extension?v=2` });
       sendResponse({ success: true });
       return false;
 
@@ -237,8 +254,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 // ── Auth callback ────────────────────────────────────────────────────────
-// TODO(phase 1, needs web app change): tokens still arrive as URL query
-// parameters. Replace with a single-use, short-lived code exchanged by POST.
+// Interim transport: tokens arrive in the URL FRAGMENT of the callback page
+// (web app v2 hand-off). The legacy query-string form is still accepted so the
+// extension works against a web app that has not been updated yet.
+// Target design: single-use PKCE code exchange (see docs/AUTH_ARCHITECTURE.md).
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!changeInfo.url) return;
@@ -254,7 +273,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   // match the path appearing inside another site's query string.)
   const apiObj = new URL(API_BASE_URL);
   const normalizeHost = (h) => h.replace(/^www\./, '');
-  if (urlObj.protocol !== 'https:' ||
+  if (urlObj.protocol !== apiObj.protocol ||
+      urlObj.port !== apiObj.port ||
       normalizeHost(urlObj.hostname) !== normalizeHost(apiObj.hostname) ||
       urlObj.pathname.replace(/\/$/, '') !== '/auth/extension/callback') {
     return;
@@ -265,9 +285,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 async function handleAuthCallback(urlObj, tabId) {
   try {
-    const token = urlObj.searchParams.get('token');
-    const refreshToken = urlObj.searchParams.get('refresh_token');
-    const userJson = urlObj.searchParams.get('user');
+    // Prefer the fragment (v2); fall back to the query string (legacy web app)
+    const fragment = new URLSearchParams(urlObj.hash.replace(/^#/, ''));
+    const params = fragment.get('token') ? fragment : urlObj.searchParams;
+    const token = params.get('token');
+    const refreshToken = params.get('refresh_token');
+    const userJson = params.get('user');
     if (!token) return;
 
     let user = null;

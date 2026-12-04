@@ -28,9 +28,8 @@ export const PRICE_MIN_VALUE = 5;
 export const PRICE_MIN_FONT_SIZE = 14;
 
 // Watchlist Scanner
-// Disabled: it spends the user's daily lookups automatically on search pages and
-// is being replaced by backend deal discovery. Flip to true only for local testing.
-export const WATCHLIST_SCANNER_ENABLED = false;
+// Feature flags are defined in src/shared/constants.js
+export { WATCHLIST_SCANNER_ENABLED, VISION_EXTRACTION_ENABLED } from '../shared/constants.js';
 export const WATCHLIST_SCAN_DELAY_MS = 500;
 export const WATCHLIST_SCANNED_TTL_MS = 60 * 60 * 1000; // 60 minutes
 export const WATCHLIST_MAX_SCANS_PER_PAGE = 10;

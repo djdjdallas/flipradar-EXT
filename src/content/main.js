@@ -1,7 +1,7 @@
 // FlipChecker Content Script - Main Entry Point
 // Orchestrates all modules for Facebook Marketplace scraping
 
-import { DOM_SETTLE_DELAY_MS } from './config.js';
+import { DOM_SETTLE_DELAY_MS, VISION_EXTRACTION_ENABLED } from './config.js';
 import {
   setLastExtractedData,
   getLastExtractedData,
@@ -71,9 +71,9 @@ async function extractData(jobId, itemId) {
   }
 
   if (isLoggedIn()) {
-    // Tier 2: Vision extraction (screenshot + Gemini)
-    console.log('[FlipChecker] Attempting vision extraction...');
-    const visionRaw = await extractWithVision();
+    // Tier 2: Vision extraction (screenshot + Gemini). Disabled by default:
+    // no screenshot is taken or uploaded without a consented, user-initiated flow.
+    const visionRaw = VISION_EXTRACTION_ENABLED ? await extractWithVision() : null;
     if (!isJobCurrent(jobId)) {
       console.log('[FlipChecker] Job cancelled during vision extraction');
       return null;
@@ -304,8 +304,10 @@ async function init() {
 
   // Listen for auth success - refresh overlay if on marketplace page
   cleanupAuthListener = onAuthSuccess(() => {
-    console.log('[FlipChecker] Auth success, checking if should refresh overlay');
-    if (isMarketplaceItemPage()) {
+    // Only refresh a result the user already asked for. Signing in must not
+    // start lookups (which count against the daily limit) on every open tab.
+    const overlayOpen = !!document.getElementById('flipchecker-overlay');
+    if (overlayOpen && isMarketplaceItemPage()) {
       initOverlay();
     }
   });

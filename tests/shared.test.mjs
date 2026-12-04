@@ -4,7 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { validateApiRequest } from '../src/shared/apiPolicy.js';
+import { validateApiRequest, buildApiUrl, ALLOWED_API_ROUTES } from '../src/shared/apiPolicy.js';
+import { toApiExtractionMethod } from '../src/shared/extractionMethod.js';
+import { API_BASE_URL, VISION_EXTRACTION_ENABLED, WATCHLIST_SCANNER_ENABLED } from '../src/shared/constants.js';
 import { classifySaveResponse } from '../src/shared/saveStates.js';
 import { soldQueryKey } from '../src/shared/soldKey.js';
 import { isCompleteListing, sanitizeInterceptedListing } from '../src/shared/listing.js';
@@ -27,6 +29,34 @@ test('proxy: rejects everything not exactly on the allowlist', () => {
   ];
   for (const path of bad) {
     assert.equal(validateApiRequest(path, 'POST').ok, false, `should block ${String(path)}`);
+  }
+});
+
+test('proxy: routes for disabled features are not reachable', () => {
+  assert.equal(VISION_EXTRACTION_ENABLED, false);
+  assert.equal(WATCHLIST_SCANNER_ENABLED, false);
+  assert.equal(validateApiRequest('/api/vision-extract', 'POST').ok, false);
+  assert.equal(validateApiRequest('/api/watchlist/alerts', 'POST').ok, false);
+  assert.deepEqual(Object.keys(ALLOWED_API_ROUTES).sort(),
+    ['/api/alerts', '/api/alerts/match', '/api/deals', '/api/extract', '/api/price-lookup']);
+});
+
+test('proxy: URL is built on the exact API origin', () => {
+  assert.equal(buildApiUrl('/api/deals'), `${API_BASE_URL}/api/deals`);
+  // Inputs that URL resolution would send to another host or change the path
+  for (const path of ['//evil.com/api/deals', 'https://evil.com/api/deals', '/\\evil.com', '/api/deals?x=1', '/api/deals#x', '/api/../admin', 'api/deals']) {
+    assert.equal(buildApiUrl(path), null, `should refuse ${path}`);
+  }
+});
+
+test('extraction method: only backend-documented values are sent', () => {
+  assert.equal(toApiExtractionMethod('graphql'), 'graphql');
+  assert.equal(toApiExtractionMethod('ai'), 'ai');
+  assert.equal(toApiExtractionMethod('dom'), 'dom');
+  assert.equal(toApiExtractionMethod('vision'), 'ai');
+  assert.equal(toApiExtractionMethod('document_title'), 'meta');
+  for (const bad of ['manual', '', null, undefined, 'constructor', '__proto__']) {
+    assert.equal(toApiExtractionMethod(bad), null, String(bad));
   }
 });
 

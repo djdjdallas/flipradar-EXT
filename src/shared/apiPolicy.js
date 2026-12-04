@@ -8,16 +8,38 @@
 // So callers send a PATH, never a URL, and it must be on this allowlist with an
 // allowed method. The service worker builds the URL and attaches the token itself.
 
+import { API_BASE_URL, VISION_EXTRACTION_ENABLED, WATCHLIST_SCANNER_ENABLED } from './constants.js';
+
+// Routes for disabled features are not reachable at all, so a bug elsewhere
+// cannot upload a screenshot or fire scanner alerts while the flag is off.
 export const ALLOWED_API_ROUTES = {
   '/api/price-lookup': ['POST'],
   '/api/deals': ['POST'],
   '/api/extract': ['POST'],
-  '/api/vision-extract': ['POST'],
   '/api/alerts': ['GET'],
   '/api/alerts/match': ['POST'],
-  '/api/watchlist/alerts': ['POST'],
-  '/api/usage': ['GET']
+  ...(VISION_EXTRACTION_ENABLED ? { '/api/vision-extract': ['POST'] } : {}),
+  ...(WATCHLIST_SCANNER_ENABLED ? { '/api/watchlist/alerts': ['POST'] } : {})
 };
+
+/**
+ * Build the request URL for an allowlisted path and prove it is on the API origin.
+ * new URL(path, base) would happily resolve "//evil.com/x" or "https://evil.com"
+ * to another host, so the result's origin is compared exactly (not by prefix).
+ * @param {string} path
+ * @returns {string|null} - Absolute URL, or null if it would leave the API origin
+ */
+export function buildApiUrl(path) {
+  const api = new URL(API_BASE_URL);
+  let url;
+  try {
+    url = new URL(path, api.origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== api.origin || url.pathname !== path || url.search || url.hash) return null;
+  return url.href;
+}
 
 /**
  * Validate a proxy request against the allowlist.

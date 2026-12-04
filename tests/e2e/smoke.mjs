@@ -28,11 +28,18 @@ const check = (name, pass, detail = '') => {
 };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+// Default run tests the extension exactly as shipped (automatic screenshots OFF).
+// E2E_VISION=1 turns the vision flag on in the throwaway test build only, to keep
+// regression coverage of the tab-binding logic that a future consented flow will reuse.
+const VISION_MODE = process.env.E2E_VISION === '1';
+console.log(`Mode: ${VISION_MODE ? 'vision flag ON (test build only)' : 'as shipped (vision flag OFF)'}\n`);
+
 // ── Mock API ─────────────────────────────────────────────────────────────
 const mock = {
   requests: [],          // { method, path, auth, body }
   refreshCalls: 0,
   dealsStatus: 200,
+  redirectMatch: false,  // when true, /api/alerts/match answers with a redirect
   vision: { title: 'Nintendo Switch OLED', price: 120 },
   extract: { title: 'Nintendo Switch OLED', price: 120 },
   count(p) { return this.requests.filter(r => r.path === p).length; }
@@ -58,6 +65,12 @@ const server = http.createServer((req, res) => {
     const auth = req.headers.authorization || null;
     mock.requests.push({ method: req.method, path: req.url, auth, body });
 
+    // Sign-in pages (plain HTML, no auth)
+    if (req.method === 'GET' && req.url.startsWith('/auth/')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end('<!doctype html><title>auth</title>ok');
+    }
+
     if (req.url === '/api/auth/refresh') {
       mock.refreshCalls++;
       await sleep(250); // long enough for concurrent callers to overlap
@@ -71,6 +84,12 @@ const server = http.createServer((req, res) => {
     switch (req.url) {
       case '/api/usage': return send(200, { tier: 'free' });
       case '/api/alerts': return send(200, { alerts: [] });
+      case '/api/alerts/match':
+        if (mock.redirectMatch) {
+          res.writeHead(307, { ...cors, Location: `http://127.0.0.1:${server.address().port}/api/alerts` });
+          return res.end();
+        }
+        return send(200, { match: {} });
       case '/api/vision-extract': return send(200, mock.vision);
       case '/api/extract': return send(200, mock.extract);
       case '/api/price-lookup':
@@ -106,11 +125,14 @@ fs.writeFileSync(constantsPath, fs.readFileSync(constantsPath, 'utf8').replace('
 const manifestPath = path.join(ext, 'manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 manifest.host_permissions.push('http://127.0.0.1/*');
-// TEST BUILD ONLY: captureVisibleTab needs activeTab (granted when the user
-// clicks the toolbar icon) or <all_urls>. Playwright cannot click the toolbar
-// icon, so the test copy gets <all_urls> to exercise the tab-binding checks.
-// The shipped manifest does NOT have it; see the check below.
-manifest.host_permissions.push('<all_urls>');
+if (VISION_MODE) {
+  // TEST BUILD ONLY. captureVisibleTab needs activeTab (granted when the user
+  // clicks the toolbar icon) or <all_urls>. Playwright cannot click the toolbar
+  // icon, so this mode adds <all_urls> and flips the feature flag in the copy.
+  manifest.host_permissions.push('<all_urls>');
+  fs.writeFileSync(constantsPath, fs.readFileSync(constantsPath, 'utf8')
+    .replace('export const VISION_EXTRACTION_ENABLED = false;', 'export const VISION_EXTRACTION_ENABLED = true;'));
+}
 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 execFileSync('node', ['esbuild.config.js'], { cwd: ext, stdio: 'pipe' });
 
@@ -142,16 +164,22 @@ const send = (msg) => popup.evaluate(m => chrome.runtime.sendMessage(m).catch(e 
 const overlayText = (page) => page.evaluate(() => document.getElementById('flipchecker-overlay')?.shadowRoot?.textContent.replace(/\s+/g, ' ') || '');
 const waitForOverlay = (page, selector) => page.waitForFunction(
   s => !!document.getElementById('flipchecker-overlay')?.shadowRoot?.querySelector(s), selector, { timeout: 30000 });
-// Close any open overlay (which restores the trigger button), then click it
-const clickCheckFlip = (page) => page.evaluate(() => {
-  document.getElementById('flipchecker-overlay')?.shadowRoot?.getElementById('close-overlay')?.click();
-  document.getElementById('flipchecker-trigger').click();
-});
+// Close any open overlay (which restores the trigger button), then click it.
+// Waits first, because a sign-in event may be refreshing the overlay.
+const clickCheckFlip = async (page) => {
+  await page.waitForFunction(() =>
+    document.getElementById('flipchecker-trigger') ||
+    document.getElementById('flipchecker-overlay')?.shadowRoot?.getElementById('close-overlay'), null, { timeout: 30000 });
+  await page.evaluate(() => {
+    document.getElementById('flipchecker-overlay')?.shadowRoot?.getElementById('close-overlay')?.click();
+    document.getElementById('flipchecker-trigger').click();
+  });
+};
 
 try {
   // 1. Signed out
   check('popup shows SIGN IN when signed out', (await popup.textContent('#link-auth')) === 'SIGN IN');
-  const blockedSignedOut = await send({ type: 'apiRequest', path: '/api/usage', method: 'GET' });
+  const blockedSignedOut = await send({ type: 'apiRequest', path: '/api/alerts', method: 'GET' });
   check('proxy returns 401 without calling the API when signed out',
     blockedSignedOut.status === 401 && mock.requests.length === 0);
 
@@ -173,7 +201,9 @@ try {
     { type: 'apiRequest', path: `${API}.evil.com/api/deals`, method: 'POST' },
     { type: 'apiRequest', path: '/api/auth/refresh', method: 'POST', body: { refresh_token: 'r1' } },
     { type: 'apiRequest', path: '/api/deals', method: 'DELETE' },
-    { type: 'apiRequest', path: '/api/usage?x=1', method: 'GET' }
+    { type: 'apiRequest', path: '/api/usage', method: 'GET' },                          // worker-internal only
+    { type: 'apiRequest', path: '//evil.example/api/deals', method: 'POST' },
+    { type: 'apiRequest', path: '/api/alerts?x=1', method: 'GET' }
   ];
   const blocked = [];
   for (const a of attempts) blocked.push(await send(a));
@@ -182,15 +212,23 @@ try {
 
   // 4. Concurrent 401s trigger exactly one refresh (rotation-safe)
   const concurrent = await popup.evaluate(() => Promise.all([1, 2, 3].map(() =>
-    chrome.runtime.sendMessage({ type: 'apiRequest', path: '/api/usage', method: 'GET' }))));
+    chrome.runtime.sendMessage({ type: 'apiRequest', path: '/api/alerts', method: 'GET' }))));
   const afterRefresh = await storage(['authToken', 'refreshToken']);
   check('3 concurrent expired requests all succeed after refresh', concurrent.every(r => r.ok && r.status === 200), JSON.stringify(concurrent));
   check('exactly one refresh call was made', mock.refreshCalls === 1, `refreshCalls=${mock.refreshCalls}`);
   check('rotated tokens are stored', afterRefresh.authToken === 'fresh-token' && afterRefresh.refreshToken === 'r2');
   check('service worker attaches the bearer token itself',
-    mock.requests.filter(r => r.path === '/api/usage').at(-1).auth === 'Bearer fresh-token');
+    mock.requests.filter(r => r.path === '/api/alerts').at(-1).auth === 'Bearer fresh-token');
 
-  // 5. Check Flip on a visible listing tab: screenshot -> vision -> valuation
+  // 4b. Redirects are refused, not followed (EXT-004)
+  mock.redirectMatch = true;
+  const alertsBefore = mock.count('/api/alerts');
+  const redirected = await send({ type: 'apiRequest', path: '/api/alerts/match', method: 'POST', body: { alert_id: 'x' } });
+  check('proxy refuses an API redirect instead of following it with the token',
+    redirected.ok === false && redirected.status === 0 && mock.count('/api/alerts') === alertsBefore, JSON.stringify(redirected));
+  mock.redirectMatch = false;
+
+  // 5. Check Flip on a visible listing tab
   const fb = await context.newPage();
   await fb.goto('https://www.facebook.com/marketplace/item/1234567890/');
   await fb.bringToFront();
@@ -198,9 +236,20 @@ try {
   await clickCheckFlip(fb);
   await waitForOverlay(fb, '#save-deal');
   let text = await overlayText(fb);
-  const visionReq = mock.requests.find(r => r.path === '/api/vision-extract');
-  check('visible tab: screenshot captured and sent for vision extraction',
-    !!visionReq && typeof visionReq.body?.screenshot === 'string' && visionReq.body.screenshot.length > 1000);
+  if (VISION_MODE) {
+    const visionReq = mock.requests.find(r => r.path === '/api/vision-extract');
+    check('[vision build] visible tab: screenshot captured and sent for vision extraction',
+      !!visionReq && typeof visionReq.body?.screenshot === 'string' && visionReq.body.screenshot.length > 1000);
+  } else {
+    check('as shipped: Check Flip takes no screenshot and never calls /api/vision-extract',
+      mock.count('/api/vision-extract') === 0 && mock.count('/api/extract') === 1,
+      `vision=${mock.count('/api/vision-extract')} extract=${mock.count('/api/extract')}`);
+    const shot = await send({ type: 'captureScreenshot' });
+    check('as shipped: service worker refuses screenshot requests', shot?.success === false && !shot.screenshot, JSON.stringify(shot)?.slice(0, 120));
+    const visionProxy = await send({ type: 'apiRequest', path: '/api/vision-extract', method: 'POST', body: { screenshot: 'x' } });
+    check('as shipped: /api/vision-extract is not reachable through the proxy',
+      visionProxy.ok === false && visionProxy.status === 0 && mock.count('/api/vision-extract') === 0);
+  }
   check('overlay shows backend eBay range', text.includes('$200 - $260'), text);
   // 200*0.87-120 = 54, 260*0.87-120 = 106.2 -> 106
   check('profit uses the shared 0.87 multiplier', text.includes('+$54 to +$106'), text);
@@ -227,6 +276,15 @@ try {
   check('403 deal limit: shown as an error, NOT saved locally',
     saved.cls.includes('error') && /limit/i.test(saved.text) && local.length === 0, JSON.stringify({ saved, local: local.length }));
 
+  check('saved deal sends a backend-documented extraction method',
+    ['graphql', 'ai', 'dom', 'meta'].includes(mock.requests.filter(r => r.path === '/api/deals').at(-1).body.extractionMethod),
+    String(mock.requests.filter(r => r.path === '/api/deals').at(-1).body.extractionMethod));
+
+  mock.dealsStatus = 429;
+  saved = await saveAndRead();
+  local = (await storage(['savedDeals'])).savedDeals || [];
+  check('429 limit: shown as an error, NOT saved locally', saved.cls.includes('error') && local.length === 0, JSON.stringify(saved));
+
   mock.dealsStatus = 500;
   saved = await saveAndRead();
   local = (await storage(['savedDeals'])).savedDeals || [];
@@ -237,23 +295,25 @@ try {
   saved = await saveAndRead();
   check('success: reported as a dashboard save', saved.cls.includes('success') && /dashboard/.test(saved.text), JSON.stringify(saved));
 
-  // 7. Screenshot is refused when the listing tab is not the visible tab (EXT-002)
-  const visionBefore = mock.count('/api/vision-extract');
-  const extractBefore = mock.count('/api/extract');
-  const other = await context.newPage();
-  await other.goto('about:blank');
-  await other.bringToFront();
-  await clickCheckFlip(fb);           // listing tab is now in the background
-  await waitForOverlay(fb, '#save-deal');
-  check('background tab: no screenshot uploaded, text extraction used instead',
-    mock.count('/api/vision-extract') === visionBefore && mock.count('/api/extract') === extractBefore + 1,
-    `vision ${visionBefore}->${mock.count('/api/vision-extract')}, extract ${extractBefore}->${mock.count('/api/extract')}`);
-  await other.close();
-  await fb.bringToFront();
+  if (VISION_MODE) {
+    // 7. Screenshot is refused when the listing tab is not the visible tab (EXT-002)
+    const visionBefore = mock.count('/api/vision-extract');
+    const extractBefore = mock.count('/api/extract');
+    const other = await context.newPage();
+    await other.goto('about:blank');
+    await other.bringToFront();
+    await clickCheckFlip(fb);           // listing tab is now in the background
+    await waitForOverlay(fb, '#save-deal');
+    check('[vision build] background tab: no screenshot uploaded, text extraction used instead',
+      mock.count('/api/vision-extract') === visionBefore && mock.count('/api/extract') === extractBefore + 1,
+      `vision ${visionBefore}->${mock.count('/api/vision-extract')}, extract ${extractBefore}->${mock.count('/api/extract')}`);
+    await other.close();
+    await fb.bringToFront();
+  }
 
   // 8. Partial extraction asks the user instead of guessing (EXT-010)
   mock.vision = { title: 'Mystery console' };   // no price
-  mock.extract = { price: 80 };                 // no title
+  mock.extract = { title: 'Mystery console' };  // no price
   const lookupsBefore = mock.count('/api/price-lookup');
   await clickCheckFlip(fb);
   await waitForOverlay(fb, '#confirm-form');
@@ -279,8 +339,48 @@ try {
   const afterLogout = await storage(['authToken', 'refreshToken', 'user']);
   check('sign out removes access token, refresh token and user', Object.keys(afterLogout).length === 0, JSON.stringify(afterLogout));
   const usageBefore = mock.requests.length;
-  const postLogout = await send({ type: 'apiRequest', path: '/api/usage', method: 'GET' });
+  const postLogout = await send({ type: 'apiRequest', path: '/api/alerts', method: 'GET' });
   check('after sign out the session cannot be restored', postLogout.status === 401 && mock.requests.length === usageBefore);
+
+  // 9b. Sign-in hand-off
+  const loginPagePromise = context.waitForEvent('page');
+  await send({ type: 'openLogin' });
+  const loginPage = await loginPagePromise;
+  await loginPage.waitForLoadState();
+  check('sign-in opens the v2 hand-off page (tokens come back in the URL fragment)', loginPage.url() === `${API}/auth/extension?v=2`, loginPage.url());
+  await loginPage.close();
+
+  const authKeys = ['authToken', 'refreshToken', 'user'];
+  const userParam = encodeURIComponent(JSON.stringify({ id: 'u1', email: 'test@example.com' }));
+  /** Open a URL in a new tab and report what ended up in credential storage. */
+  const openCallback = async (url) => {
+    await sw.evaluate(k => chrome.storage.local.remove(k), authKeys);
+    const page = await context.newPage();
+    await page.goto(url).catch(() => {});            // the worker may close the tab mid-navigation
+    await sleep(800);
+    const stored = await storage(authKeys);
+    const closed = page.isClosed();
+    if (!closed) await page.close();
+    return { stored, closed };
+  };
+
+  await context.route('https://evil.example/**', r => r.fulfill({ contentType: 'text/html', body: 'x' }));
+  let cb = await openCallback(`https://evil.example/auth/extension/callback#token=stolen&refresh_token=stolen`);
+  check('callback on another origin is ignored', Object.keys(cb.stored).length === 0, JSON.stringify(cb.stored));
+  cb = await openCallback(`https://evil.example/?next=${encodeURIComponent(API + '/auth/extension/callback')}#token=stolen`);
+  check('callback path inside another site\'s URL is ignored', Object.keys(cb.stored).length === 0);
+  cb = await openCallback(`${API}/auth/extension/callback/extra#token=stolen`);
+  check('near-miss callback path on the API origin is ignored', Object.keys(cb.stored).length === 0);
+
+  cb = await openCallback(`${API}/auth/extension/callback?token=legacy-token&refresh_token=legacy-r&user=${userParam}`);
+  check('legacy query-string hand-off still signs in (web app not yet updated)',
+    cb.stored.authToken === 'legacy-token' && cb.stored.refreshToken === 'legacy-r' && cb.closed, JSON.stringify(Object.keys(cb.stored)));
+  cb = await openCallback(`${API}/auth/extension/callback#token=frag-token&refresh_token=frag-r&user=${userParam}`);
+  check('fragment hand-off signs in, stores all three keys and closes the tab',
+    cb.stored.authToken === 'frag-token' && cb.stored.refreshToken === 'frag-r' && cb.stored.user?.email === 'test@example.com' && cb.closed,
+    JSON.stringify(Object.keys(cb.stored)));
+  check('fragment tokens never reached the server', !mock.requests.some(r => r.path.includes('frag-token')) );
+  await sw.evaluate(k => chrome.storage.local.remove(k), authKeys);
 
   // 10. Signed out: no invented valuation (EXT-009)
   await fb.bringToFront();

@@ -7,6 +7,7 @@ import { apiRequest } from './apiClient.js';
 import { getEbayUrl, isDataFresh } from './utils/pricing.js';
 import { SAVE_STATUS, classifySaveResponse } from '../shared/saveStates.js';
 import { soldQueryKey } from '../shared/soldKey.js';
+import { toApiExtractionMethod } from '../shared/extractionMethod.js';
 
 /**
  * Fetch eBay price data from API
@@ -71,7 +72,7 @@ export async function saveDealToApi(data, priceData) {
     title: data.title,
     price: data.price,
     itemId: data.itemId,
-    extractionMethod: data.source,
+    extractionMethod: toApiExtractionMethod(data.source),
     location: data.location,
     sellerName: data.seller,
     images: data.images?.length ? data.images : (data.imageUrl ? [data.imageUrl] : null),

@@ -11,8 +11,10 @@ reference for the companion web app (`flipradar` repo) that the extension talks 
 - `src/shared/` - pure modules shared by all three bundles (constants, proxy allowlist, save states, validation)
 - `dist/` - esbuild output, committed, referenced by `manifest.json`. Never edit by hand.
 - `tests/` - `npm test` (unit, Node test runner), `npm run test:e2e` (Playwright + mock API)
+- `scripts/` - `package.js` (store zip), `verify-package.js` (release hygiene), `package-files.js` (the shipped file list)
+- `docs/` - API contract, auth architecture, credential exposure report, remediation backlog
 
-Commands: `npm run build`, `npm run watch`, `npm test`, `npm run test:e2e`, `npm run package` (zip for the Web Store).
+Commands: `npm run build`, `npm run watch`, `npm test`, `npm run test:e2e`, `npm run verify`, `npm run package` (zip for the Web Store).
 Always run `npm run build` and commit `dist/` after changing `src/`.
 
 ## Extension rules (do not regress)
@@ -32,21 +34,24 @@ Always run `npm run build` and commit `dist/` after changing `src/`.
 - **One fee multiplier**: `EBAY_FEE_MULTIPLIER` in `src/shared/constants.js`. Long term the backend should return profit.
 - **Page-world data is untrusted** (`window.postMessage` from the GraphQL interceptor, URL params on eBay).
   Sanitize it and insert it with `textContent` / `escapeHtml`, never raw `innerHTML`.
-- **Screenshots are bound to the requesting tab** and discarded if the tab or URL changed.
+- **No automatic screenshots.** `VISION_EXTRACTION_ENABLED` is `false`: the worker refuses capture and
+  `/api/vision-extract` is not on the allowlist. Re-enable only with a user-initiated, consented flow.
+  The capture code stays bound to the requesting tab and discards the image if the tab or URL changed.
+- **The proxy builds URLs on the exact API origin and uses `redirect: 'error'`.** Never follow redirects with a token.
+- **Sign-in hand-off:** the extension opens `/auth/extension?v=2` and reads tokens from the callback URL
+  fragment (query string accepted for an older web app). Callback is matched on exact origin and path.
 - The watchlist scanner is disabled (`WATCHLIST_SCANNER_ENABLED`). The GraphQL interceptor, eBay reader
   and DOM cascade are scheduled for removal in V2. Do not extend them.
 
 ## Known gaps
 
-- Login still receives tokens as URL query params on `/auth/extension/callback`. Needs a web app change
-  (single-use code exchange).
-- `captureVisibleTab` needs `activeTab` or `<all_urls>`. The manifest has neither for a click on the in-page
-  Check Flip button, so vision extraction only works if the user clicked the toolbar icon on that tab first.
-  Otherwise it fails closed and the cascade falls through to text extraction.
+- Sign-in still passes long-lived tokens through a URL (fragment). Target is a PKCE code exchange with an
+  extension-specific session. See `docs/AUTH_ARCHITECTURE.md`.
+- The extension currently shares the website's Supabase session (same refresh-token family).
 - Tokens live in `chrome.storage.local`, which content scripts can read (isolated world, not page scripts).
-- The web app must accept `Authorization: Bearer <jwt>` on every endpoint below. That needs the
-  `fix/extension-bearer-auth` change in `flipradar` deployed. Before it, only `/api/extract`,
-  `/api/vision-extract` and `/api/auth/refresh` work from the extension; the rest return 401.
+- The web app must accept Bearer JWTs on every endpoint (`flipradar` PR 1). Until that is deployed only
+  `/api/extract` and `/api/auth/refresh` work from the extension.
+- Status of every finding: `docs/REMEDIATION_BACKLOG.md`.
 
 ---
 
@@ -62,75 +67,18 @@ FlipChecker is a SaaS platform + Chrome extension for Facebook Marketplace flipp
 
 ## Cross-Repository API Contract
 
-Verified against the `flipradar` route handlers (branch `fix/extension-bearer-auth`, based on `main` `fb26c15`).
+Full request/response shapes, error codes and consumers: **`docs/CROSS_REPO_API_CONTRACT.md`**.
+Read it before changing any API call. Summary:
 
-**Auth for every row marked JWT:** `Authorization: Bearer <Supabase access token>`, attached by the
-service worker. If an Authorization header is present the server uses only that: a bad or expired
-token is `401` and it never falls back to cookies. The dashboard uses cookie sessions on the same routes.
-
-| Endpoint | Method | Auth | Extension consumer | Notable errors |
-|---|---|---|---|---|
-| `/api/auth/refresh` | POST | none (refresh token in body) | service worker only | `400` missing token, `401` refresh failed |
-| `/api/usage` | GET | JWT | service worker (30-min token check) | `401` |
-| `/api/extract` | POST | JWT only | `aiExtractor.js` | `401`, `429` daily limit |
-| `/api/vision-extract` | POST | JWT only | `visionExtractor.js` | `401`, `429`, `400` over 5MB |
-| `/api/price-lookup` | POST | JWT | `api.js` `fetchPriceData` | `401`, `429` daily limit, `400` query under 2 chars |
-| `/api/deals` | POST | JWT | `api.js` `saveDealToApi`, popup | `401`, `403` deal limit, `400` missing url |
-| `/api/alerts` | GET | JWT | `alertChecker.js` | `401` |
-| `/api/alerts/match` | POST | JWT | `alertChecker.js` | `401`, `404` alert not owned |
-| `/api/watchlist/alerts` | POST | JWT | `watchlistScanner.js` (disabled) | `401`, `404` filter not owned |
-
-Not called by the extension: `GET/PATCH/DELETE /api/deals`, `/api/watchlist/filters`, `/api/price-history`,
-`/api/analytics`, `/api/checkout`, `/api/billing/portal` (the last two are cookie-only).
-
-### `POST /api/extract` - AI text extraction
-- **Input:** `{ pageText: string, url?: string }`
-- **Output:** `{ title, price, originalPrice, location, seller, daysListed, condition, extractionMethod: 'ai', usage }`
-- On a model/parse failure it still returns `200` with all fields `null` plus `error`. Treat null title/price as incomplete.
-- Counts against the daily lookup limit
-
-### `POST /api/vision-extract` - Screenshot extraction
-- **Input:** `{ screenshot: <base64 jpeg, max 5MB>, url?: string }`
-- **Output:** same shape as `/api/extract` with `extractionMethod: 'vision'`. Same `200`-with-nulls failure mode.
-
-### `POST /api/price-lookup` - eBay price estimates
-- **Input:** `{ query: string, category?: string, dealId?: string }`
-- **Output:** `{ source, cached, query, prices: { low, high, avg, median, sample_count }, samples[], ebay_search_url, usage: { allowed, used, limit, remaining }, dealUpdated }`
-- `source` by tier: free `estimate` (active listings less 20%), flipper `ebay_active` (less 15%), pro `ebay_sold`
-- `429` `{ error: 'Daily limit reached', usage }` when over the daily limit
-- Results cached 24 hours in `price_cache`
-
-### `POST /api/deals` - Save a deal
-- **Input (extension format):** `{ url, title, price, itemId, extractionMethod, location, sellerName, condition, description, images[], ebay_search_url, priceData: { ebayLow, ebayHigh, ebayAvg, soldCount } }`
-- **Output:** `{ deal, isUpdate, format }`
-- **Upsert:** if `itemId` matches an existing deal for the user it updates instead of duplicating
-- **Deal limits:** free 25, flipper 1000, pro unlimited. Over the limit returns `403` `{ error: 'Deal limit reached', limit, tier }` and nothing is saved.
-- **Profit:** `estimated_profit = (ebayEstimate * 0.87) - askingPrice`, calculated server-side
-
-### `GET /api/usage` - Limits and usage
-- **Output:** `{ tier, lookups: { used, limit, remaining, resets_at }, deals: { saved, limit }, limits }`
-
-### `POST /api/auth/refresh` - Token refresh
-- **Input:** `{ refresh_token }` **Output:** `{ access_token, refresh_token, expires_in }`
-- Called only by the service worker. Not on the content-script allowlist.
-
-### `GET /api/alerts`
-- **Output:** `{ alerts: [{ id, search_query, max_price, is_active }] }` (active alerts only)
-
-### `POST /api/alerts/match`
-- **Input:** `{ alert_id, listing_title, listing_price, source_url }` **Output:** `{ match }`
-
-### `POST /api/watchlist/alerts`
-- **Input:** `{ filter_id, listing_title, listing_price, ebay_avg_price, estimated_profit, listing_url, fb_listing_id }`
-- **Output:** `{ alert }` or `{ alert, duplicate: true }`
-
-### Dashboard-only deal routes
-- `GET /api/deals?limit&offset&status` returns `{ deals[], total, limit, offset }`
-- `PATCH /api/deals` takes `{ id, status?, purchase_price?, sold_price?, notes? }`. On `sold`: `actual_profit = (sold_price * 0.84) - purchase_price`
-- `DELETE /api/deals?id=<id>`
-
-There is no API-key authentication. The `fr_` key system, `/api/api-key` and `profiles.api_key` were
-removed in migration 008 and must not be reintroduced.
+- Every endpoint takes `Authorization: Bearer <Supabase access token>`, attached by the service worker only.
+- Content scripts may call (via the proxy allowlist): `POST /api/price-lookup`, `POST /api/deals`,
+  `POST /api/extract`, `GET /api/alerts`, `POST /api/alerts/match`.
+- Worker-internal: `POST /api/auth/refresh`, `GET /api/usage`.
+- Disabled with their feature flags: `POST /api/vision-extract`, `POST /api/watchlist/alerts`.
+- `extractionMethod` sent to `/api/deals` must be one of `graphql`, `ai`, `dom`, `meta`
+  (`toApiExtractionMethod` maps `vision` to `ai` and `document_title` to `meta`).
+- Limits: saved deals free 25 / flipper 1000 / pro unlimited (`403` over limit); daily lookups `429`.
+- There is no API-key authentication. Do not reintroduce it.
 
 ---
 
@@ -138,12 +86,13 @@ removed in migration 008 and must not be reintroduced.
 
 Supabase session tokens only.
 
-- User logs in via `/auth/extension` in the web app
-- Page redirects to `/auth/extension/callback?token=...&refresh_token=...&user=...`
-- The service worker reads the tokens from that URL (exact origin and path check), stores them in
+- Extension opens `/auth/extension?v=2`; the user signs in on the web app
+- The page navigates to `/auth/extension/callback#token=...&refresh_token=...&user=...` (fragment, never
+  sent to the server). Without `v=2` the web app uses the legacy query-string form.
+- The service worker reads the tokens from the tab URL (exact origin and path check), stores them in
   `chrome.storage.local` and closes the tab
 - Requests carry `Authorization: Bearer <access_token>`
-- On a `401` the service worker calls `/api/auth/refresh` once and retries
+- On a `401` the service worker calls `/api/auth/refresh` once (single-flight) and retries
 
 ---
 
