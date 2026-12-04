@@ -347,7 +347,7 @@ try {
   await send({ type: 'openLogin' });
   const loginPage = await loginPagePromise;
   await loginPage.waitForLoadState();
-  check('sign-in opens the v2 hand-off page (tokens come back in the URL fragment)', loginPage.url() === `${API}/auth/extension?v=2`, loginPage.url());
+  check('sign-in opens the web app sign-in page', loginPage.url() === `${API}/auth/extension`, loginPage.url());
   await loginPage.close();
 
   const authKeys = ['authToken', 'refreshToken', 'user'];
@@ -372,9 +372,8 @@ try {
   cb = await openCallback(`${API}/auth/extension/callback/extra#token=stolen`);
   check('near-miss callback path on the API origin is ignored', Object.keys(cb.stored).length === 0);
 
-  cb = await openCallback(`${API}/auth/extension/callback?token=legacy-token&refresh_token=legacy-r&user=${userParam}`);
-  check('legacy query-string hand-off still signs in (web app not yet updated)',
-    cb.stored.authToken === 'legacy-token' && cb.stored.refreshToken === 'legacy-r' && cb.closed, JSON.stringify(Object.keys(cb.stored)));
+  cb = await openCallback(`${API}/auth/extension/callback?token=query-token&refresh_token=query-r&user=${userParam}`);
+  check('query-string hand-off is not accepted', Object.keys(cb.stored).length === 0, JSON.stringify(Object.keys(cb.stored)));
   cb = await openCallback(`${API}/auth/extension/callback#token=frag-token&refresh_token=frag-r&user=${userParam}`);
   check('fragment hand-off signs in, stores all three keys and closes the tab',
     cb.stored.authToken === 'frag-token' && cb.stored.refreshToken === 'frag-r' && cb.stored.user?.email === 'test@example.com' && cb.closed,

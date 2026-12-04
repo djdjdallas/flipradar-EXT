@@ -12,7 +12,7 @@ reference for the companion web app (`flipradar` repo) that the extension talks 
 - `dist/` - esbuild output, committed, referenced by `manifest.json`. Never edit by hand.
 - `tests/` - `npm test` (unit, Node test runner), `npm run test:e2e` (Playwright + mock API)
 - `scripts/` - `package.js` (store zip), `verify-package.js` (release hygiene), `package-files.js` (the shipped file list)
-- `docs/` - API contract, auth architecture, credential exposure report, remediation backlog
+- `docs/` - API contract, auth architecture
 
 Commands: `npm run build`, `npm run watch`, `npm test`, `npm run test:e2e`, `npm run verify`, `npm run package` (zip for the Web Store).
 Always run `npm run build` and commit `dist/` after changing `src/`.
@@ -38,8 +38,8 @@ Always run `npm run build` and commit `dist/` after changing `src/`.
   `/api/vision-extract` is not on the allowlist. Re-enable only with a user-initiated, consented flow.
   The capture code stays bound to the requesting tab and discards the image if the tab or URL changed.
 - **The proxy builds URLs on the exact API origin and uses `redirect: 'error'`.** Never follow redirects with a token.
-- **Sign-in hand-off:** the extension opens `/auth/extension?v=2` and reads tokens from the callback URL
-  fragment (query string accepted for an older web app). Callback is matched on exact origin and path.
+- **Sign-in hand-off:** the extension opens `/auth/extension` and reads the session from the callback URL
+  fragment only. Query strings are not accepted. Callback is matched on exact origin and path.
 - The watchlist scanner is disabled (`WATCHLIST_SCANNER_ENABLED`). The GraphQL interceptor, eBay reader
   and DOM cascade are scheduled for removal in V2. Do not extend them.
 
@@ -49,9 +49,9 @@ Always run `npm run build` and commit `dist/` after changing `src/`.
   extension-specific session. See `docs/AUTH_ARCHITECTURE.md`.
 - The extension currently shares the website's Supabase session (same refresh-token family).
 - Tokens live in `chrome.storage.local`, which content scripts can read (isolated world, not page scripts).
-- The web app must accept Bearer JWTs on every endpoint (`flipradar` PR 1). Until that is deployed only
-  `/api/extract` and `/api/auth/refresh` work from the extension.
-- Status of every finding: `docs/REMEDIATION_BACKLOG.md`.
+- The web app must accept Bearer JWTs on every endpoint and use the fragment hand-off (`flipradar` PRs 1 and 2).
+  This extension version needs both deployed.
+- The extension has never been published. There are no installed versions to stay compatible with.
 
 ---
 
@@ -86,9 +86,9 @@ Read it before changing any API call. Summary:
 
 Supabase session tokens only.
 
-- Extension opens `/auth/extension?v=2`; the user signs in on the web app
+- Extension opens `/auth/extension`; the user signs in on the web app
 - The page navigates to `/auth/extension/callback#token=...&refresh_token=...&user=...` (fragment, never
-  sent to the server). Without `v=2` the web app uses the legacy query-string form.
+  sent to the server)
 - The service worker reads the tokens from the tab URL (exact origin and path check), stores them in
   `chrome.storage.local` and closes the tab
 - Requests carry `Authorization: Bearer <access_token>`

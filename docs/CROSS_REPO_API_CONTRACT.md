@@ -78,24 +78,23 @@ removed in migration 008 and must not be reintroduced.
 
 | Step | Who | Detail |
 |---|---|---|
-| 1 | Extension | Opens `https://www.flipchecker.io/auth/extension?v=2` |
-| 2 | Web app | User signs in (email or Google). Google returns to `/auth/extension` with cookies set; no tokens in a server redirect. |
+| 1 | Extension | Opens `https://www.flipchecker.io/auth/extension` |
+| 2 | Web app | User signs in (email or Google) |
 | 3 | Web app | Navigates to `/auth/extension/callback#token=<access>&refresh_token=<refresh>&user=<json>` |
 | 4 | Extension | Service worker reads the fragment from the tab URL, stores the three values, closes the tab |
-| 5 | Web app | Callback page removes the fragment from the address bar and never starts analytics |
+| 5 | Web app | Callback page clears the fragment from the address bar |
 
-Without `v=2` (extensions before 1.4.0) step 3 uses the query string instead of the fragment.
-The extension accepts either. `www.flipchecker.io` is the primary host; the apex redirects to it.
+Fragment only; a query string is ignored. `www.flipchecker.io` is the primary host; the apex redirects to it.
 
-## Test evidence
+## Tests
 
-| Suite | Where | Kind | Last result |
-|---|---|---|---|
-| `npm test` | `flipradar-EXT` | unit | 14 of 14 |
-| `npm run test:e2e` | `flipradar-EXT` | real Chromium, mock API, fake facebook/ebay pages | 34 of 34 as shipped; 33 of 33 with the vision flag on in the test build |
-| `npm run verify` | `flipradar-EXT` | build reproducibility and package contents | pass |
-| `npm run test:auth` | `flipradar` PR 1 | real route handlers, real local Postgres with RLS, stand-in for Supabase Auth/PostgREST | 207 of 207 (84 of 135 on `main` before aborting) |
-| `tests/analytics-redaction/redact.test.mjs` | `flipradar` PR 2 | unit | 10 of 10 |
-| `tests/analytics-redaction/browser.mjs` | `flipradar` PR 2 | real Chromium, real `next dev`, analytics intercepted | 16 of 16 (2 of 10 on `main`) |
+| Suite | Repo | Kind |
+|---|---|---|
+| `npm test` | `flipradar-EXT` | unit |
+| `npm run test:e2e` | `flipradar-EXT` | real Chromium, mock API, fake facebook/ebay pages |
+| `npm run test:integration` | `flipradar-EXT` + `flipradar` | real Chromium, real web app route handlers, local Postgres |
+| `npm run verify` | `flipradar-EXT` | build reproducibility and package contents |
+| `npm run test:auth` | `flipradar` | real route handlers, local Postgres with RLS |
+| `tests/analytics-redaction/` | `flipradar` | unit and real Chromium |
 
-None of these ran against production, a real Facebook page, real eBay, Stripe, PostHog or a real Supabase project.
+None of these run against production, a real Facebook page, real eBay, Stripe or a real Supabase project.

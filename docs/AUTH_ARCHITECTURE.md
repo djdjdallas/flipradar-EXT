@@ -5,11 +5,8 @@ Statements about Supabase behaviour come from its documentation and need a spike
 
 ## Today
 
-- The web page hands the **website's own session** (access + refresh token) to the extension through a URL.
-- Website and extension therefore share one Supabase session and one refresh-token family.
-  Whichever side refreshes first rotates the token; the other side is then holding a used token.
-  Expect unexplained sign-outs on one side, and signing out of the website kills the extension.
-- Extension sign-out only deletes local storage. The session stays valid on the server.
+- The web page hands its own session to the extension through the callback URL fragment.
+- Website and extension therefore share one Supabase session. A separate extension session is the goal.
 
 ## Options
 

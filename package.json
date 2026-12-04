@@ -10,7 +10,8 @@
     "package": "node scripts/package.js",
     "test": "node --test tests/shared.test.mjs",
     "test:e2e": "node tests/e2e/smoke.mjs",
-    "verify": "node scripts/verify-package.js"
+    "verify": "node scripts/verify-package.js",
+    "test:integration": "node tests/e2e/cross-repo.mjs"
   },
   "devDependencies": {
     "archiver": "^7.0.0",

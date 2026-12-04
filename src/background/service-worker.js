@@ -211,9 +211,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.type) {
     case 'openLogin':
-      // v=2 tells the web app to hand the session back in the URL fragment,
-      // which is never sent to the server (query strings end up in access logs).
-      chrome.tabs.create({ url: `${API_BASE_URL}/auth/extension?v=2` });
+      chrome.tabs.create({ url: `${API_BASE_URL}/auth/extension` });
       sendResponse({ success: true });
       return false;
 
@@ -254,10 +252,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 // ── Auth callback ────────────────────────────────────────────────────────
-// Interim transport: tokens arrive in the URL FRAGMENT of the callback page
-// (web app v2 hand-off). The legacy query-string form is still accepted so the
-// extension works against a web app that has not been updated yet.
-// Target design: single-use PKCE code exchange (see docs/AUTH_ARCHITECTURE.md).
+// Interim transport: the session arrives in the URL FRAGMENT of the callback
+// page. Fragments are never sent to a server. Query strings are not accepted.
+// Target design: PKCE authorization-code flow (see docs/AUTH_ARCHITECTURE.md).
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!changeInfo.url) return;
@@ -285,9 +282,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 async function handleAuthCallback(urlObj, tabId) {
   try {
-    // Prefer the fragment (v2); fall back to the query string (legacy web app)
-    const fragment = new URLSearchParams(urlObj.hash.replace(/^#/, ''));
-    const params = fragment.get('token') ? fragment : urlObj.searchParams;
+    // Fragment only. A query string is ignored on purpose.
+    const params = new URLSearchParams(urlObj.hash.replace(/^#/, ''));
     const token = params.get('token');
     const refreshToken = params.get('refresh_token');
     const userJson = params.get('user');
