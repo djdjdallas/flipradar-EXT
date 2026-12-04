@@ -44,8 +44,9 @@ Always run `npm run build` and commit `dist/` after changing `src/`.
   Check Flip button, so vision extraction only works if the user clicked the toolbar icon on that tab first.
   Otherwise it fails closed and the cascade falls through to text extraction.
 - Tokens live in `chrome.storage.local`, which content scripts can read (isolated world, not page scripts).
-- Response shapes below are what the extension code consumes. They have not been re-verified against the
-  current web app.
+- The web app must accept `Authorization: Bearer <jwt>` on every endpoint below. That needs the
+  `fix/extension-bearer-auth` change in `flipradar` deployed. Before it, only `/api/extract`,
+  `/api/vision-extract` and `/api/auth/refresh` work from the extension; the rest return 401.
 
 ---
 
@@ -59,60 +60,77 @@ FlipChecker is a SaaS platform + Chrome extension for Facebook Marketplace flipp
 
 ---
 
-## API Endpoints the Extension Calls
+## Cross-Repository API Contract
 
-All endpoints require a Supabase JWT: `Authorization: Bearer <access_token>`. The service worker attaches it.
+Verified against the `flipradar` route handlers (branch `fix/extension-bearer-auth`, based on `main` `fb26c15`).
 
-### `POST /api/extract` — AI-Powered Data Extraction
-- **Input:** `{ content: string }` (page text/HTML)
-- **Output:** `{ title, price, originalPrice, location, seller, daysListed, condition, extractionMethod: 'ai' }`
-- Uses Claude Sonnet to parse FB listing data from raw page content
-- Detects price drops (strikethrough prices)
+**Auth for every row marked JWT:** `Authorization: Bearer <Supabase access token>`, attached by the
+service worker. If an Authorization header is present the server uses only that: a bad or expired
+token is `401` and it never falls back to cookies. The dashboard uses cookie sessions on the same routes.
 
-### `POST /api/price-lookup` — eBay Price Estimates
+| Endpoint | Method | Auth | Extension consumer | Notable errors |
+|---|---|---|---|---|
+| `/api/auth/refresh` | POST | none (refresh token in body) | service worker only | `400` missing token, `401` refresh failed |
+| `/api/usage` | GET | JWT | service worker (30-min token check) | `401` |
+| `/api/extract` | POST | JWT only | `aiExtractor.js` | `401`, `429` daily limit |
+| `/api/vision-extract` | POST | JWT only | `visionExtractor.js` | `401`, `429`, `400` over 5MB |
+| `/api/price-lookup` | POST | JWT | `api.js` `fetchPriceData` | `401`, `429` daily limit, `400` query under 2 chars |
+| `/api/deals` | POST | JWT | `api.js` `saveDealToApi`, popup | `401`, `403` deal limit, `400` missing url |
+| `/api/alerts` | GET | JWT | `alertChecker.js` | `401` |
+| `/api/alerts/match` | POST | JWT | `alertChecker.js` | `401`, `404` alert not owned |
+| `/api/watchlist/alerts` | POST | JWT | `watchlistScanner.js` (disabled) | `401`, `404` filter not owned |
+
+Not called by the extension: `GET/PATCH/DELETE /api/deals`, `/api/watchlist/filters`, `/api/price-history`,
+`/api/analytics`, `/api/checkout`, `/api/billing/portal` (the last two are cookie-only).
+
+### `POST /api/extract` - AI text extraction
+- **Input:** `{ pageText: string, url?: string }`
+- **Output:** `{ title, price, originalPrice, location, seller, daysListed, condition, extractionMethod: 'ai', usage }`
+- On a model/parse failure it still returns `200` with all fields `null` plus `error`. Treat null title/price as incomplete.
+- Counts against the daily lookup limit
+
+### `POST /api/vision-extract` - Screenshot extraction
+- **Input:** `{ screenshot: <base64 jpeg, max 5MB>, url?: string }`
+- **Output:** same shape as `/api/extract` with `extractionMethod: 'vision'`. Same `200`-with-nulls failure mode.
+
+### `POST /api/price-lookup` - eBay price estimates
 - **Input:** `{ query: string, category?: string, dealId?: string }`
-- **Output (as consumed by the extension):** `{ source, prices: { low, high, avg, median, sample_count }, samples[], ebay_search_url, usage: { used, limit } }`
-- `429` when the daily lookup limit is reached
-- Fetches active eBay listings via Browse API, removes outliers (10th-90th percentile)
-- Caches results for 24 hours in `price_cache` table
-- If `dealId` provided, auto-updates the deal with price data
-- **Tier-based discount factor:** free=20%, flipper=15%, pro=10% (applied to active listing prices to estimate actual sale prices)
+- **Output:** `{ source, cached, query, prices: { low, high, avg, median, sample_count }, samples[], ebay_search_url, usage: { allowed, used, limit, remaining }, dealUpdated }`
+- `source` by tier: free `estimate` (active listings less 20%), flipper `ebay_active` (less 15%), pro `ebay_sold`
+- `429` `{ error: 'Daily limit reached', usage }` when over the daily limit
+- Results cached 24 hours in `price_cache`
 
-### `POST /api/deals` — Save a Deal
-- **Supports two payload formats:**
-  - **New format (camelCase, preferred):** `{ url, title, price, itemId, extractionMethod, location, seller, condition, priceData: { ebayLow, ebayHigh, ebayAvg, ebaySearchUrl } }`
-  - **Legacy format (snake_case):** `{ source_url, user_title, user_asking_price, ebay_estimate_low, ... }`
-- Auto-detects format via presence of `itemId`/`extractionMethod`/camelCase fields
-- **Upsert:** If `fb_listing_id` (from `itemId`) matches existing deal for user, updates instead of duplicating
-- **Deal limits:** free=25, flipper=500, pro=unlimited. Over the limit returns `403` (the extension also treats `429` as a limit). The deal is then not saved anywhere.
-- **Profit calculation:** `estimated_profit = (ebayEstimate * 0.87) - askingPrice`
+### `POST /api/deals` - Save a deal
+- **Input (extension format):** `{ url, title, price, itemId, extractionMethod, location, sellerName, condition, description, images[], ebay_search_url, priceData: { ebayLow, ebayHigh, ebayAvg, soldCount } }`
+- **Output:** `{ deal, isUpdate, format }`
+- **Upsert:** if `itemId` matches an existing deal for the user it updates instead of duplicating
+- **Deal limits:** free 25, flipper 1000, pro unlimited. Over the limit returns `403` `{ error: 'Deal limit reached', limit, tier }` and nothing is saved.
+- **Profit:** `estimated_profit = (ebayEstimate * 0.87) - askingPrice`, calculated server-side
 
-### `GET /api/deals` — List Deals
-- **Query params:** `limit`, `offset`, `status`
-- **Output:** `{ deals[], total }`
+### `GET /api/usage` - Limits and usage
+- **Output:** `{ tier, lookups: { used, limit, remaining, resets_at }, deals: { saved, limit }, limits }`
 
-### `PATCH /api/deals` — Update Deal
-- **Input:** `{ id, status?, purchase_price?, sold_price?, notes? }`
-- Status options: `watching`, `contacted`, `purchased`, `sold`, `passed`, `expired`
-- On "sold": calculates `actual_profit = (sold_price * 0.84) - purchase_price`
-
-### `DELETE /api/deals` — Remove Deal
-- **Input:** `{ id }`
-
-### `GET /api/usage` — Check Limits
-- **Output:** `{ tier, lookupsUsed, lookupsLimit, lookupsRemaining, dealsSaved, dealsLimit }`
-
-### `POST /api/vision-extract` - Screenshot Extraction
-- **Input:** `{ screenshot: <base64 jpeg>, url }` **Output:** same shape as `/api/extract`
-
-### `POST /api/auth/refresh` - Token Refresh
-- **Input:** `{ refresh_token }` **Output:** `{ access_token, refresh_token }`
+### `POST /api/auth/refresh` - Token refresh
+- **Input:** `{ refresh_token }` **Output:** `{ access_token, refresh_token, expires_in }`
 - Called only by the service worker. Not on the content-script allowlist.
 
-### `GET /api/alerts`, `POST /api/alerts/match`, `POST /api/watchlist/alerts`
-- Alert definitions and match reporting
+### `GET /api/alerts`
+- **Output:** `{ alerts: [{ id, search_query, max_price, is_active }] }` (active alerts only)
 
-The API-key endpoints (`/api/api-key`) and `profiles.api_key` were removed in migration 008.
+### `POST /api/alerts/match`
+- **Input:** `{ alert_id, listing_title, listing_price, source_url }` **Output:** `{ match }`
+
+### `POST /api/watchlist/alerts`
+- **Input:** `{ filter_id, listing_title, listing_price, ebay_avg_price, estimated_profit, listing_url, fb_listing_id }`
+- **Output:** `{ alert }` or `{ alert, duplicate: true }`
+
+### Dashboard-only deal routes
+- `GET /api/deals?limit&offset&status` returns `{ deals[], total, limit, offset }`
+- `PATCH /api/deals` takes `{ id, status?, purchase_price?, sold_price?, notes? }`. On `sold`: `actual_profit = (sold_price * 0.84) - purchase_price`
+- `DELETE /api/deals?id=<id>`
+
+There is no API-key authentication. The `fr_` key system, `/api/api-key` and `profiles.api_key` were
+removed in migration 008 and must not be reintroduced.
 
 ---
 
@@ -158,10 +176,13 @@ Supabase session tokens only.
 
 | | Free | Flipper ($19/mo) | Pro ($39/mo) |
 |---|---|---|---|
-| Price lookups/day | 10 | 100 | 500 |
-| Saved deals | 25 | 500 | Unlimited |
-| Price alerts | 1 | 10 | 50 |
-| eBay data | Active listings (20% discount) | Active listings (15% discount) | Active listings (10% discount) |
+| Price lookups/day | 10 | 150 | 10,000 |
+| Saved deals | 25 | 1000 | Unlimited |
+| Price alerts | 1 | 20 | 100 |
+| Watchlist filters | 1 | 20 | 100 |
+| eBay data | Active listings less 20% (`estimate`) | Active listings less 15% (`ebay_active`) | Sold listings (`ebay_sold`) |
+
+Limits are as enforced in code (`increment_usage`, `get_tier_limits`, route handlers), which may differ from the pricing page.
 
 ---
 
@@ -170,7 +191,7 @@ Supabase session tokens only.
 - **Profit estimation:** `(ebayPrice * 0.87) - askingPrice` (13% eBay+PayPal fees). The extension uses the same 0.87 via `EBAY_FEE_MULTIPLIER`.
 - **Actual profit (on sale):** `(soldPrice * 0.84) - purchasePrice` (16% total fees)
 - **eBay price calculation:** Fetches active listings, strips outliers at 10th/90th percentile, calculates low/high/avg/median
-- **Usage tracking:** RPC function `increment_usage()` checks tier limits before allowing lookups
+- **Usage tracking:** RPC function `increment_usage()` checks tier limits before allowing lookups and extractions (service role only since migration 007)
 - **Daily reset:** `reset_daily_usage()` resets counters (cron-triggered)
 
 ---
