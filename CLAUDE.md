@@ -1,8 +1,61 @@
-# FlipChecker Web - Project Overview (for Extension Context)
+# FlipChecker Chrome Extension
 
-This is a reference document describing the FlipChecker web app, to be used as context in the companion Chrome extension project.
+This repo is the Chrome extension (Manifest V3). The second half of this file is a
+reference for the companion web app (`flipradar` repo) that the extension talks to.
+
+## Extension layout
+
+- `src/background/service-worker.js` - auth storage, token refresh, API proxy, screenshot capture
+- `src/content/` - Facebook Marketplace content script (entry: `main.js`), eBay sold-page reader
+- `src/popup/` - toolbar popup
+- `src/shared/` - pure modules shared by all three bundles (constants, proxy allowlist, save states, validation)
+- `dist/` - esbuild output, committed, referenced by `manifest.json`. Never edit by hand.
+- `tests/` - `npm test` (unit, Node test runner), `npm run test:e2e` (Playwright + mock API)
+- `scripts/` - `package.js` (store zip), `verify-package.js` (release hygiene), `package-files.js` (the shipped file list)
+- `docs/` - API contract, auth architecture
+
+Commands: `npm run build`, `npm run watch`, `npm test`, `npm run test:e2e`, `npm run verify`, `npm run package` (zip for the Web Store).
+Always run `npm run build` and commit `dist/` after changing `src/`.
+
+## Extension rules (do not regress)
+
+- **Auth is Supabase JWT + refresh token only.** The `fr_` API-key system was removed from
+  the backend (migration 008). Do not add `X-API-Key` headers or `/api/api-key` calls.
+- **Only the service worker touches tokens.** Content scripts and the popup send
+  `{ type: 'apiRequest', path, method, body }`. They never send a URL or an `Authorization` header.
+  New endpoints must be added to the allowlist in `src/shared/apiPolicy.js`.
+- **Token refresh is single-flight** in the service worker (refresh tokens rotate, so concurrent
+  refreshes would log the user out). Do not add refresh logic anywhere else.
+- **Sign-out clears `AUTH_STORAGE_KEYS`** (`authToken`, `refreshToken`, `user`). Add any new credential key there.
+- **No valuation without market data.** Never derive a price range from the seller's asking price.
+  Show "Insufficient market data" instead.
+- **A listing needs both title and price** (`isCompleteListing`) before a lookup. Otherwise show the confirm form.
+- **eBay sold data is matched by exact key** (`soldQueryKey`). No fuzzy or word-overlap reuse.
+- **One fee multiplier**: `EBAY_FEE_MULTIPLIER` in `src/shared/constants.js`. Long term the backend should return profit.
+- **Page-world data is untrusted** (`window.postMessage` from the GraphQL interceptor, URL params on eBay).
+  Sanitize it and insert it with `textContent` / `escapeHtml`, never raw `innerHTML`.
+- **No automatic screenshots.** `VISION_EXTRACTION_ENABLED` is `false`: the worker refuses capture and
+  `/api/vision-extract` is not on the allowlist. Re-enable only with a user-initiated, consented flow.
+  The capture code stays bound to the requesting tab and discards the image if the tab or URL changed.
+- **The proxy builds URLs on the exact API origin and uses `redirect: 'error'`.** Never follow redirects with a token.
+- **Sign-in hand-off:** the extension opens `/auth/extension` and reads the session from the callback URL
+  fragment only. Query strings are not accepted. Callback is matched on exact origin and path.
+- The watchlist scanner is disabled (`WATCHLIST_SCANNER_ENABLED`). The GraphQL interceptor, eBay reader
+  and DOM cascade are scheduled for removal in V2. Do not extend them.
+
+## Known gaps
+
+- Sign-in still passes long-lived tokens through a URL (fragment). Target is a PKCE code exchange with an
+  extension-specific session. See `docs/AUTH_ARCHITECTURE.md`.
+- The extension currently shares the website's Supabase session (same refresh-token family).
+- Tokens live in `chrome.storage.local`, which content scripts can read (isolated world, not page scripts).
+- The web app must accept Bearer JWTs on every endpoint and use the fragment hand-off (`flipradar` PRs 1 and 2).
+  This extension version needs both deployed.
+- The extension has never been published. There are no installed versions to stay compatible with.
 
 ---
+
+# FlipChecker Web - Reference
 
 ## What FlipChecker Is
 
@@ -12,74 +65,34 @@ FlipChecker is a SaaS platform + Chrome extension for Facebook Marketplace flipp
 
 ---
 
-## API Endpoints the Extension Calls
+## Cross-Repository API Contract
 
-All endpoints require auth via `Authorization: Bearer <jwt>` or `X-API-Key: fr_XXXX` header.
+Full request/response shapes, error codes and consumers: **`docs/CROSS_REPO_API_CONTRACT.md`**.
+Read it before changing any API call. Summary:
 
-### `POST /api/extract` — AI-Powered Data Extraction
-- **Input:** `{ content: string }` (page text/HTML)
-- **Output:** `{ title, price, originalPrice, location, seller, daysListed, condition, extractionMethod: 'ai' }`
-- Uses Claude Sonnet to parse FB listing data from raw page content
-- Detects price drops (strikethrough prices)
-
-### `POST /api/price-lookup` — eBay Price Estimates
-- **Input:** `{ query: string, category?: string, dealId?: string }`
-- **Output:** `{ low, high, avg, median, sample_count, samples[], source, isCached }`
-- Fetches active eBay listings via Browse API, removes outliers (10th-90th percentile)
-- Caches results for 24 hours in `price_cache` table
-- If `dealId` provided, auto-updates the deal with price data
-- **Tier-based discount factor:** free=20%, flipper=15%, pro=10% (applied to active listing prices to estimate actual sale prices)
-
-### `POST /api/deals` — Save a Deal
-- **Supports two payload formats:**
-  - **New format (camelCase, preferred):** `{ url, title, price, itemId, extractionMethod, location, seller, condition, priceData: { ebayLow, ebayHigh, ebayAvg, ebaySearchUrl } }`
-  - **Legacy format (snake_case):** `{ source_url, user_title, user_asking_price, ebay_estimate_low, ... }`
-- Auto-detects format via presence of `itemId`/`extractionMethod`/camelCase fields
-- **Upsert:** If `fb_listing_id` (from `itemId`) matches existing deal for user, updates instead of duplicating
-- **Deal limits:** free=25, flipper=500, pro=unlimited
-- **Profit calculation:** `estimated_profit = (ebayEstimate * 0.87) - askingPrice`
-
-### `GET /api/deals` — List Deals
-- **Query params:** `limit`, `offset`, `status`
-- **Output:** `{ deals[], total }`
-
-### `PATCH /api/deals` — Update Deal
-- **Input:** `{ id, status?, purchase_price?, sold_price?, notes? }`
-- Status options: `watching`, `contacted`, `purchased`, `sold`, `passed`, `expired`
-- On "sold": calculates `actual_profit = (sold_price * 0.84) - purchase_price`
-
-### `DELETE /api/deals` — Remove Deal
-- **Input:** `{ id }`
-
-### `GET /api/usage` — Check Limits
-- **Output:** `{ tier, lookupsUsed, lookupsLimit, lookupsRemaining, dealsSaved, dealsLimit }`
-
-### `POST /api/api-key` — Generate API Key
-### `GET /api/api-key` — Get Masked Key Status
-### `DELETE /api/api-key` — Revoke Key
+- Every endpoint takes `Authorization: Bearer <Supabase access token>`, attached by the service worker only.
+- Content scripts may call (via the proxy allowlist): `POST /api/price-lookup`, `POST /api/deals`,
+  `POST /api/extract`, `GET /api/alerts`, `POST /api/alerts/match`.
+- Worker-internal: `POST /api/auth/refresh`, `GET /api/usage`.
+- Disabled with their feature flags: `POST /api/vision-extract`, `POST /api/watchlist/alerts`.
+- `extractionMethod` sent to `/api/deals` must be one of `graphql`, `ai`, `dom`, `meta`
+  (`toApiExtractionMethod` maps `vision` to `ai` and `document_title` to `meta`).
+- Limits: saved deals free 25 / flipper 1000 / pro unlimited (`403` over limit); daily lookups `429`.
+- There is no API-key authentication. Do not reintroduce it.
 
 ---
 
 ## Authentication
 
-The extension can authenticate two ways:
+Supabase session tokens only.
 
-### 1. JWT Token (Session-Based)
-- User logs in via `/auth/extension` page in the web app
-- Page captures Supabase session, redirects to `/auth/extension/callback?token=...&refresh_token=...`
-- Extension captures tokens from the redirect URL
-- Sent as: `Authorization: Bearer <access_token>`
-
-### 2. API Key
-- User generates key in dashboard settings (`/dashboard/settings`)
-- Keys are prefixed with `fr_` (e.g., `fr_abc123xyz`)
-- Sent as: `X-API-Key: fr_XXXX` or `Authorization: Bearer fr_XXXX`
-- Auth layer auto-detects `fr_` prefix to route to API key lookup
-
-### Auth Resolution Order (in `lib/auth.js`)
-1. Check for `X-API-Key` header → look up in `profiles.api_key`
-2. Check `Authorization: Bearer` header → if starts with `fr_`, treat as API key; otherwise treat as JWT
-3. Fall back to Supabase session cookies
+- Extension opens `/auth/extension`; the user signs in on the web app
+- The page navigates to `/auth/extension/callback#token=...&refresh_token=...&user=...` (fragment, never
+  sent to the server)
+- The service worker reads the tokens from the tab URL (exact origin and path check), stores them in
+  `chrome.storage.local` and closes the tab
+- Requests carry `Authorization: Bearer <access_token>`
+- On a `401` the service worker calls `/api/auth/refresh` once (single-flight) and retries
 
 ---
 
@@ -89,7 +102,6 @@ The extension can authenticate two ways:
 - `id` (UUID, matches auth.users), `email`, `tier` (free/flipper/pro)
 - `stripe_customer_id`, `stripe_subscription_id`, `subscription_status`
 - `lookups_used_today`, `lookups_reset_at`, `deals_saved_count`
-- `api_key` (unique, indexed)
 
 ### `deals`
 - `user_id`, `fb_listing_id` (unique per user for dedup)
@@ -113,19 +125,22 @@ The extension can authenticate two ways:
 
 | | Free | Flipper ($19/mo) | Pro ($39/mo) |
 |---|---|---|---|
-| Price lookups/day | 10 | 100 | 500 |
-| Saved deals | 25 | 500 | Unlimited |
-| Price alerts | 1 | 10 | 50 |
-| eBay data | Active listings (20% discount) | Active listings (15% discount) | Active listings (10% discount) |
+| Price lookups/day | 10 | 150 | 10,000 |
+| Saved deals | 25 | 1000 | Unlimited |
+| Price alerts | 1 | 20 | 100 |
+| Watchlist filters | 1 | 20 | 100 |
+| eBay data | Active listings less 20% (`estimate`) | Active listings less 15% (`ebay_active`) | Sold listings (`ebay_sold`) |
+
+Limits are as enforced in code (`increment_usage`, `get_tier_limits`, route handlers), which may differ from the pricing page.
 
 ---
 
 ## Key Business Logic
 
-- **Profit estimation:** `(ebayPrice * 0.87) - askingPrice` (13% eBay+PayPal fees)
+- **Profit estimation:** `(ebayPrice * 0.87) - askingPrice` (13% eBay+PayPal fees). The extension uses the same 0.87 via `EBAY_FEE_MULTIPLIER`.
 - **Actual profit (on sale):** `(soldPrice * 0.84) - purchasePrice` (16% total fees)
 - **eBay price calculation:** Fetches active listings, strips outliers at 10th/90th percentile, calculates low/high/avg/median
-- **Usage tracking:** RPC function `increment_usage()` checks tier limits before allowing lookups
+- **Usage tracking:** RPC function `increment_usage()` checks tier limits before allowing lookups and extractions (service role only since migration 007)
 - **Daily reset:** `reset_daily_usage()` resets counters (cron-triggered)
 
 ---

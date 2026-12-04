@@ -3,7 +3,7 @@
 // Global state object
 let state = {
   currentUrl: typeof window !== 'undefined' ? window.location.href : null,
-  authToken: null,
+  loggedIn: false, // whether a session exists; the token itself stays in the service worker
   currentUser: null,
   lastExtractedData: null,
   currentJobId: null,
@@ -27,11 +27,11 @@ export function setState(updates) {
 }
 
 /**
- * Get auth token from state
- * @returns {string|null}
+ * Whether the user has a session (the content script never holds the token)
+ * @returns {boolean}
  */
-export function getAuthToken() {
-  return state.authToken;
+export function isAuthenticated() {
+  return !!state.loggedIn;
 }
 
 /**

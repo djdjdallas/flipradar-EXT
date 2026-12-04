@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Unit tests for the security-relevant pure modules (proxy allowlist,
+      # save states, sold-price keying, listing validation)
+      - run: npm test
+      # Reproducible build, committed dist/ matches src/, package list matches manifest
+      - run: npm run verify
+      - name: dist/ is committed and up to date
+        run: git diff --exit-code -- dist

@@ -1,9 +1,8 @@
 // FlipChecker Content Script - Main Entry Point
 // Orchestrates all modules for Facebook Marketplace scraping
 
-import { DOM_SETTLE_DELAY_MS } from './config.js';
+import { DOM_SETTLE_DELAY_MS, VISION_EXTRACTION_ENABLED } from './config.js';
 import {
-  setState,
   setLastExtractedData,
   getLastExtractedData,
   startNewJob,
@@ -23,124 +22,127 @@ import { extractWithAI, transformAIData } from './aiExtractor.js';
 import { extractWithVision, transformVisionData } from './visionExtractor.js';
 import { fetchPriceData } from './api.js';
 import { initAuth, onAuthSuccess, onSoldDataReceived, isLoggedIn } from './auth.js';
-import { createOverlay, createLoadingOverlay, showTriggerButton } from './overlay.js';
+import { createOverlay, createLoadingOverlay, createConfirmOverlay, showTriggerButton } from './overlay.js';
 import { checkAlerts } from './alertChecker.js';
 import { isSearchResultsPage } from './searchScraper.js';
+import { isCompleteListing } from '../shared/listing.js';
 import { initWatchlistScanner, cleanupWatchlistScanner } from './watchlistScanner.js';
 
 /**
  * Data extraction cascade:
- * 1. GraphQL (intercepted) - fastest, most reliable when available
+ * 1. GraphQL (intercepted) - fastest when available (sanitised, untrusted source)
  * 2. Vision (screenshot + Gemini) - DOM-agnostic, resilient to layout changes
  * 3. AI text extraction (Claude) - resilient to DOM changes, uses backend AI
  * 4. DOM scraping - fallback using tiered selectors
  *
+ * A tier's result is only accepted when it has BOTH a title and a price
+ * (isCompleteListing). A title without a price cannot be valued, and a price
+ * without a title would be valued against the wrong product. If no tier
+ * produces a complete listing, the best partial result is returned with
+ * complete=false and the user is asked to confirm/fill the details instead of
+ * the extension guessing.
+ *
  * @param {string} jobId - Current job ID for race condition checking
  * @param {string} itemId - Facebook item ID
- * @returns {Promise<{data: object, method: string}|null>}
+ * @returns {Promise<{data: object, method: string, complete: boolean}|null>}
  */
 async function extractData(jobId, itemId) {
-  let data = null;
-  let method = 'none';
-
   // Check job is still current before starting
   if (!isJobCurrent(jobId)) {
     console.log('[FlipChecker] Job cancelled before extraction, aborting');
     return null;
   }
 
+  // Best incomplete result seen so far (used to prefill the confirm form)
+  let partial = null;
+  const consider = (candidate) => {
+    if (isCompleteListing(candidate)) return true;
+    if (candidate && (candidate.title || candidate.price != null) && (!partial || (!partial.title && candidate.title))) {
+      partial = candidate;
+    }
+    return false;
+  };
+
   // Tier 1: Check for intercepted GraphQL data (fastest)
   const graphQLData = getInterceptedData(itemId);
-  if (graphQLData) {
+  if (consider(graphQLData)) {
     console.log('[FlipChecker] Using intercepted GraphQL data');
-    data = graphQLData;
-    method = 'graphql';
+    return { data: graphQLData, method: 'graphql', complete: true };
   }
 
-  // Tier 2: Try vision extraction (screenshot + Gemini) if logged in and no GraphQL data
-  if (!data && isLoggedIn()) {
-    console.log('[FlipChecker] Attempting vision extraction...');
-    const visionData = await extractWithVision();
-
-    // Check job still current after async operation
+  if (isLoggedIn()) {
+    // Tier 2: Vision extraction (screenshot + Gemini). Disabled by default:
+    // no screenshot is taken or uploaded without a consented, user-initiated flow.
+    const visionRaw = VISION_EXTRACTION_ENABLED ? await extractWithVision() : null;
     if (!isJobCurrent(jobId)) {
       console.log('[FlipChecker] Job cancelled during vision extraction');
       return null;
     }
-
-    if (visionData && (visionData.title || visionData.price)) {
-      data = transformVisionData(visionData, itemId);
-      method = 'vision';
-      console.log('[FlipChecker] Vision extraction successful:', data.title);
-    } else {
-      console.log('[FlipChecker] Vision extraction returned no usable data');
+    const visionData = visionRaw ? transformVisionData(visionRaw, itemId) : null;
+    if (consider(visionData)) {
+      return { data: visionData, method: 'vision', complete: true };
     }
-  }
 
-  // Tier 3: Try AI text extraction if logged in and no data yet
-  if (!data && isLoggedIn()) {
+    // Tier 3: AI text extraction
     console.log('[FlipChecker] Attempting AI extraction...');
-    const aiData = await extractWithAI();
-
-    // Check job still current after async operation
+    const aiRaw = await extractWithAI();
     if (!isJobCurrent(jobId)) {
       console.log('[FlipChecker] Job cancelled during AI extraction');
       return null;
     }
-
-    if (aiData && (aiData.title || aiData.price)) {
-      data = transformAIData(aiData, itemId);
-      method = 'ai';
-      console.log('[FlipChecker] AI extraction successful:', data.title);
-    } else {
-      console.log('[FlipChecker] AI extraction returned no usable data');
+    const aiData = aiRaw ? transformAIData(aiRaw, itemId) : null;
+    if (consider(aiData)) {
+      return { data: aiData, method: 'ai', complete: true };
     }
   }
 
   // Tier 4: DOM extraction fallback
-  if (!data || (!data.title && !data.price)) {
-    console.log('[FlipChecker] Using DOM extraction (fallback)...');
+  console.log('[FlipChecker] Using DOM extraction (fallback)...');
 
-    // Wait for content to be ready (pass jobId for self-cancellation)
-    const previousTitle = getLastExtractedData()?.title || null;
-    const waitResult = await waitForNewContent(previousTitle, itemId, undefined, jobId);
+  // Wait for content to be ready (pass jobId for self-cancellation)
+  const previousTitle = getLastExtractedData()?.title || null;
+  const waitResult = await waitForNewContent(previousTitle, itemId, undefined, jobId);
 
-    // Check job still current after waiting
-    if (!isJobCurrent(jobId)) {
-      console.log('[FlipChecker] Job cancelled during DOM wait');
-      return null;
-    }
-
-    if (waitResult === 'timeout') {
-      // DOM never settled — use document.title for title and try to parse price from it.
-      // Don't scrape stale DOM elements for price/image.
-      const title = document.title
-        .replace(/\s*[\|\-]\s*(Facebook|Marketplace).*$/i, '')
-        .replace(/\s*[-–]\s*\$[\d,]+.*$/, '')
-        .trim();
-      const priceMatch = document.title.match(/\$[\d,]+/);
-      const price = priceMatch ? parseFloat(priceMatch[0].replace(/[$,]/g, '')) : null;
-      data = {
-        title: title || null,
-        price: price,
-        location: null,
-        seller: null,
-        daysListed: null,
-        imageUrl: null, // Don't use stale DOM image
-        itemId: itemId,
-        source: 'document_title'
-      };
-      method = 'document_title';
-      console.log('[FlipChecker] DOM timed out, using document.title only:', data.title, 'price:', data.price);
-    } else {
-      data = extractAllData(itemId);
-      method = 'dom';
-      console.log('[FlipChecker] DOM extraction result:', data.title);
-    }
+  // Check job still current after waiting
+  if (!isJobCurrent(jobId)) {
+    console.log('[FlipChecker] Job cancelled during DOM wait');
+    return null;
   }
 
-  console.log('[FlipChecker] Extraction complete (method:', method + '):', data?.title);
-  return { data, method };
+  let domData;
+  let method;
+  if (waitResult === 'timeout') {
+    // DOM never settled — use document.title for title and try to parse price from it.
+    // Don't scrape stale DOM elements for price/image.
+    const title = document.title
+      .replace(/\s*[\|\-]\s*(Facebook|Marketplace).*$/i, '')
+      .replace(/\s*[-–]\s*\$[\d,]+.*$/, '')
+      .trim();
+    const priceMatch = document.title.match(/\$[\d,]+/);
+    domData = {
+      title: title || null,
+      price: priceMatch ? parseFloat(priceMatch[0].replace(/[$,]/g, '')) : null,
+      location: null,
+      seller: null,
+      daysListed: null,
+      imageUrl: null, // Don't use stale DOM image
+      itemId: itemId,
+      source: 'document_title'
+    };
+    method = 'document_title';
+  } else {
+    domData = extractAllData(itemId);
+    method = 'dom';
+  }
+
+  if (consider(domData)) {
+    return { data: domData, method, complete: true };
+  }
+
+  // Nothing complete: hand back the best partial for the user to confirm
+  const fallback = partial || { title: null, price: null, itemId, source: method };
+  console.log('[FlipChecker] Extraction incomplete, asking user to confirm');
+  return { data: { ...fallback, itemId }, method: fallback.source || method, complete: false };
 }
 
 /**
@@ -181,32 +183,35 @@ async function initOverlay() {
     return;
   }
 
-  const { data, method } = result;
+  const { data, complete } = result;
 
-  // Store for next comparison on navigation
-  setLastExtractedData(data);
-
-  console.log('[FlipChecker] Final data (method: ' + method + '):', {
-    title: data.title,
-    price: data.price,
-    itemId: data.itemId,
-    imageUrl: data.imageUrl?.substring(0, 80) || null,
-    images: data.images?.map(u => u?.substring(0, 80)) || [],
-    source: data.source
-  });
-
-  // Check if we got usable data
-  if (!data.title && !data.price) {
-    console.log('[FlipChecker] Could not extract listing data');
-    // Show overlay with error state
-    await createOverlay({ title: null, price: null, itemId }, null);
+  if (!complete) {
+    // Could not read both title and price with confidence. Ask instead of guessing.
+    createConfirmOverlay(data, (confirmed) => {
+      const confirmJobId = startNewJob();
+      createLoadingOverlay({ title: confirmed.title, itemId });
+      valueListing({ ...data, ...confirmed }, confirmJobId);
+    });
     endJob(jobId);
     return;
   }
 
-  // Fetch eBay price data if logged in and have title
+  await valueListing(data, jobId);
+}
+
+/**
+ * Look up market value for a complete listing and render the overlay
+ * @param {object} data - Listing with title and price
+ * @param {string} jobId - Job ID for race condition checking
+ */
+async function valueListing(data, jobId) {
+  // Store for next comparison on navigation
+  setLastExtractedData(data);
+
+  // Fetch eBay price data if logged in
   let priceData = null;
-  if (isLoggedIn() && data.title) {
+  let alertMatches = [];
+  if (isLoggedIn()) {
     priceData = await fetchPriceData(data.title);
 
     // Check job still current after price lookup
@@ -215,12 +220,13 @@ async function initOverlay() {
       endJob(jobId);
       return;
     }
-  }
 
-  // Check alerts (fire-and-forget match saves, but pass matches to overlay)
-  let alertMatches = [];
-  if (isLoggedIn() && data.title) {
+    // Check alerts (fire-and-forget match saves, but pass matches to overlay)
     alertMatches = await checkAlerts(data);
+    if (!isJobCurrent(jobId)) {
+      endJob(jobId);
+      return;
+    }
   }
 
   // Create the full overlay
@@ -298,8 +304,10 @@ async function init() {
 
   // Listen for auth success - refresh overlay if on marketplace page
   cleanupAuthListener = onAuthSuccess(() => {
-    console.log('[FlipChecker] Auth success, checking if should refresh overlay');
-    if (isMarketplaceItemPage()) {
+    // Only refresh a result the user already asked for. Signing in must not
+    // start lookups (which count against the daily limit) on every open tab.
+    const overlayOpen = !!document.getElementById('flipchecker-overlay');
+    if (overlayOpen && isMarketplaceItemPage()) {
       initOverlay();
     }
   });

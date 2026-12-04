@@ -2,7 +2,7 @@
 // Passive scanning orchestrator: filter matching, price lookups, badge injection, alert storage
 
 import {
-  API_BASE_URL,
+  WATCHLIST_SCANNER_ENABLED,
   WATCHLIST_SCAN_DELAY_MS,
   WATCHLIST_SCANNED_TTL_MS,
   WATCHLIST_MAX_SCANS_PER_PAGE,
@@ -11,6 +11,7 @@ import {
 import { extractListingCards } from './searchScraper.js';
 import { fetchPriceData } from './api.js';
 import { isLoggedIn } from './auth.js';
+import { apiRequest } from './apiClient.js';
 
 // Module state
 let isScanning = false;
@@ -27,6 +28,10 @@ let debounceTimer = null;
  */
 export function initWatchlistScanner() {
   cancelled = false;
+
+  // Scanner is switched off (see config.js). It would spend daily lookups
+  // without the user asking for them.
+  if (!WATCHLIST_SCANNER_ENABLED) return;
 
   if (!isLoggedIn()) {
     console.log('[FlipChecker] Watchlist: not logged in, skipping');
@@ -163,7 +168,7 @@ async function scanPage(filters) {
       }
 
       // Calculate profit
-      const ebayAvg = priceData?.prices?.avg || priceData?.avg;
+      const ebayAvg = priceData?.ebay_avg;
       if (!ebayAvg) continue;
 
       const profit = Math.round((ebayAvg * EBAY_FEE_MULTIPLIER) - listing.price);
@@ -303,7 +308,7 @@ function reinjectBadges() {
  * @param {number} profit
  */
 function storeAlert(listing, filter, priceData, profit) {
-  const ebayAvg = priceData?.prices?.avg || priceData?.avg || null;
+  const ebayAvg = priceData?.ebay_avg || null;
 
   const alert = {
     id: `alert_${listing.id}_${Date.now()}`,
@@ -334,35 +339,15 @@ function storeAlert(listing, filter, priceData, profit) {
   });
 
   // Fire-and-forget: store alert on server
-  try {
-    chrome.runtime.sendMessage({
-      type: 'apiRequest',
-      url: `${getApiBaseUrl()}/api/watchlist/alerts`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: {
-        filter_id: filter.id,
-        listing_title: listing.title,
-        listing_price: listing.price,
-        ebay_avg_price: ebayAvg,
-        estimated_profit: profit,
-        listing_url: listing.url,
-        fb_listing_id: listing.id
-      }
-    });
-  } catch (e) {
-    // Fire-and-forget, ignore errors
-  }
-}
-
-/**
- * Get API base URL from config
- * @returns {string}
- */
-function getApiBaseUrl() {
-  return API_BASE_URL;
+  apiRequest('/api/watchlist/alerts', 'POST', {
+    filter_id: filter.id,
+    listing_title: listing.title,
+    listing_price: listing.price,
+    ebay_avg_price: ebayAvg,
+    estimated_profit: profit,
+    listing_url: listing.url,
+    fb_listing_id: listing.id
+  });
 }
 
 /**

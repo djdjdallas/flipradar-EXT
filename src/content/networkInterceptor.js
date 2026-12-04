@@ -1,6 +1,13 @@
 // FlipChecker Network Interception
 // Intercepts fetch/XHR requests to capture GraphQL responses containing listing data
 // This provides data faster and more reliably than DOM scraping when available
+//
+// TRUST BOUNDARY: the data arrives by window.postMessage from the page world.
+// Any script on the page can post the same message, so every payload is treated
+// as untrusted and passed through sanitizeInterceptedListing() before caching.
+// Scheduled for removal in V2. Do not add new patterns here.
+
+import { sanitizeInterceptedListing } from '../shared/listing.js';
 
 // Cache for intercepted data, keyed by item ID
 const interceptedData = new Map();
@@ -138,13 +145,14 @@ function handleInterceptedData(itemId, data) {
 export function setupNetworkInterception() {
   // Listen for intercepted data messages from page context
   window.addEventListener('message', (event) => {
-    // Only accept messages from same window
-    if (event.source !== window) return;
+    // Only accept messages from this window and this origin
+    if (event.source !== window || event.origin !== window.location.origin) return;
 
     // Check for our custom message type
     if (event.data?.type === 'FLIPCHECKER_GRAPHQL_RESPONSE') {
-      const parsed = parseGraphQLResponse(event.data.data);
-      if (parsed && parsed.itemId) {
+      // Sanitise: numeric ID, typed and length-capped strings, sane price, https images
+      const parsed = sanitizeInterceptedListing(parseGraphQLResponse(event.data.data));
+      if (parsed) {
         handleInterceptedData(parsed.itemId, parsed);
       }
     }

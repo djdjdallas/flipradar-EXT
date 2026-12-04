@@ -1,8 +1,8 @@
 // FlipChecker Alert Checker
 // Checks extracted listing data against user's active alerts
 
-import { API_BASE_URL } from './config.js';
-import { getAuthToken } from './state.js';
+import { isAuthenticated } from './state.js';
+import { apiRequest } from './apiClient.js';
 
 // Cache alerts locally to avoid fetching on every check
 let cachedAlerts = null;
@@ -21,34 +21,22 @@ async function fetchAlerts() {
     return cachedAlerts;
   }
 
-  const authToken = getAuthToken();
-  if (!authToken) return [];
+  if (!isAuthenticated()) return [];
 
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({
-      type: 'apiRequest',
-      url: `${API_BASE_URL}/api/alerts`,
-      method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${authToken}`
-      }
-    }, (response) => {
-      if (chrome.runtime.lastError || !response?.ok) {
-        console.warn('[FlipChecker] Failed to fetch alerts');
-        resolve(cachedAlerts || []);
-        return;
-      }
+  const response = await apiRequest('/api/alerts', 'GET');
+  if (!response.ok) {
+    console.warn('[FlipChecker] Failed to fetch alerts');
+    return cachedAlerts || [];
+  }
 
-      cachedAlerts = response.data?.alerts || [];
-      cacheTimestamp = now;
-      resolve(cachedAlerts);
-    });
-  });
+  cachedAlerts = response.data?.alerts || [];
+  cacheTimestamp = now;
+  return cachedAlerts;
 }
 
 /**
  * Check if a title fuzzy-matches a search query
- * Uses word overlap (same approach as getStoredSoldData)
+ * Uses word overlap (fine for a notification; never used for pricing)
  * @param {string} title - Listing title
  * @param {string} query - Alert search query
  * @returns {boolean}
@@ -82,27 +70,16 @@ function titleMatches(title, query) {
  * @param {object} data - Listing data
  */
 function saveAlertMatch(alert, data) {
-  const authToken = getAuthToken();
-  if (!authToken) return;
+  if (!isAuthenticated()) return;
 
-  chrome.runtime.sendMessage({
-    type: 'apiRequest',
-    url: `${API_BASE_URL}/api/alerts/match`,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${authToken}`
-    },
-    body: {
-      alert_id: alert.id,
-      listing_title: data.title,
-      listing_price: data.price,
-      source_url: window.location.href
-    }
-  }, (response) => {
-    if (chrome.runtime.lastError) {
-      console.warn('[FlipChecker] Failed to save alert match');
-    }
+  // Fire-and-forget
+  apiRequest('/api/alerts/match', 'POST', {
+    alert_id: alert.id,
+    listing_title: data.title,
+    listing_price: data.price,
+    source_url: window.location.href
+  }).then((response) => {
+    if (!response.ok) console.warn('[FlipChecker] Failed to save alert match');
   });
 }
 

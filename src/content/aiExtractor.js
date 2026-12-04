@@ -2,8 +2,9 @@
 // Uses backend AI service to extract listing data from page text
 // More resilient to DOM changes than direct scraping
 
-import { API_BASE_URL, PAGE_TEXT_MAX_LENGTH } from './config.js';
-import { getAuthToken } from './state.js';
+import { PAGE_TEXT_MAX_LENGTH } from './config.js';
+import { isAuthenticated } from './state.js';
+import { apiRequest } from './apiClient.js';
 import { getPageText } from './utils/dom.js';
 import { parsePrice } from './utils/pricing.js';
 
@@ -14,53 +15,26 @@ import { parsePrice } from './utils/pricing.js';
  * @returns {Promise<object|null>} - Extracted data or null if failed
  */
 export async function extractWithAI() {
-  const authToken = getAuthToken();
-
-  if (!authToken) {
+  if (!isAuthenticated()) {
     console.log('[FlipChecker] AI extraction skipped - not logged in');
     return null;
   }
 
-  return new Promise((resolve) => {
-    // Get page text content for AI analysis
-    const pageText = getPageText(PAGE_TEXT_MAX_LENGTH);
-    console.log('[FlipChecker] Sending page text to AI extraction (' + pageText.length + ' chars)');
+  // Get page text content for AI analysis
+  const pageText = getPageText(PAGE_TEXT_MAX_LENGTH);
+  console.log('[FlipChecker] Sending page text to AI extraction (' + pageText.length + ' chars)');
 
-    chrome.runtime.sendMessage({
-      type: 'apiRequest',
-      url: `${API_BASE_URL}/api/extract`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authToken}`
-      },
-      body: {
-        pageText,
-        url: window.location.href
-      }
-    }, (response) => {
-      if (chrome.runtime.lastError) {
-        console.log('[FlipChecker] AI extraction message error:', chrome.runtime.lastError);
-        resolve(null);
-        return;
-      }
-
-      if (!response) {
-        console.log('[FlipChecker] AI extraction - no response');
-        resolve(null);
-        return;
-      }
-
-      if (!response.ok) {
-        console.log('[FlipChecker] AI extraction failed:', response.status, response.error || response.data?.error);
-        resolve(null);
-        return;
-      }
-
-      console.log('[FlipChecker] AI extraction successful:', response.data);
-      resolve(response.data);
-    });
+  const response = await apiRequest('/api/extract', 'POST', {
+    pageText,
+    url: window.location.href
   });
+
+  if (!response.ok || !response.data) {
+    console.log('[FlipChecker] AI extraction failed:', response.status, response.error || response.data?.error);
+    return null;
+  }
+
+  return response.data;
 }
 
 /**

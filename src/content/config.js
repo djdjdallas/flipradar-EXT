@@ -4,17 +4,15 @@
 export const OVERLAY_ID = 'flipchecker-overlay';
 export const TRIGGER_BUTTON_ID = 'flipchecker-trigger';
 
-// API Configuration
-export const API_BASE_URL = 'https://www.flipchecker.io';
+// API base URL and fee multiplier live in src/shared/constants.js (single source
+// of truth shared with the service worker and popup)
+export { API_BASE_URL, EBAY_FEE_MULTIPLIER } from '../shared/constants.js';
 
 // Cache Configuration
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 // Local Storage Limits
 export const MAX_LOCAL_DEALS = 100;
-
-// eBay Fee Calculation
-export const EBAY_FEE_MULTIPLIER = 0.84; // 13% eBay + 3% payment fees
 
 // Timing Constants
 export const DEBOUNCE_MS = 100;
@@ -30,6 +28,8 @@ export const PRICE_MIN_VALUE = 5;
 export const PRICE_MIN_FONT_SIZE = 14;
 
 // Watchlist Scanner
+// Feature flags are defined in src/shared/constants.js
+export { WATCHLIST_SCANNER_ENABLED, VISION_EXTRACTION_ENABLED } from '../shared/constants.js';
 export const WATCHLIST_SCAN_DELAY_MS = 500;
 export const WATCHLIST_SCANNED_TTL_MS = 60 * 60 * 1000; // 60 minutes
 export const WATCHLIST_MAX_SCANS_PER_PAGE = 10;

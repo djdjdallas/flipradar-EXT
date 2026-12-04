@@ -13,20 +13,7 @@ const zipName = `flipchecker-v${version}.zip`;
 const zipPath = path.join(ROOT, zipName);
 
 // Files to include in the package
-const FILES = [
-  'manifest.json',
-  'popup.html',
-  'popup.css',
-  'styles.css',
-  'icons/icon16.png',
-  'icons/icon48.png',
-  'icons/icon128.png',
-  'dist/background.js',
-  'dist/content.js',
-  'dist/popup.js',
-  'dist/ebay-reader.js',
-  'dist/network-interceptor-page.js',
-];
+const FILES = require('./package-files');
 
 async function main() {
   // 1. Run production build
